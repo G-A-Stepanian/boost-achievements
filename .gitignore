@@ -1,0 +1,28 @@
+# Локальные настройки и ключи
+.env
+.env.*
+!.env.example
+auth.yml
+.auth/
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Редакторы и системные файлы
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+*.orig

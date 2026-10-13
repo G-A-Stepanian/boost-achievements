@@ -1,0 +1,36 @@
+stages:
+  - test
+  - build
+
+backend-check:
+  stage: test
+  tags: [docker]
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+  script:
+    - >-
+      docker run --rm -v "$CI_PROJECT_DIR:/usr/src/app:ro" -w /usr/src/app
+      -e PYTHONPYCACHEPREFIX=/tmp/pycache
+      -e SERVICE_REGISTRY_URL=https://example.invalid/api
+      -e USER_PROFILES_API_URL=https://example.invalid
+      -e CORPORATION_API_URL=https://example.invalid
+      python:3.12-slim
+      sh -ec "pip install --quiet -r requirements.txt ruff &&
+      python -m unittest discover -s tests -q &&
+      ruff check --no-cache --config ruff.toml app tests &&
+      python -m compileall -q app tests"
+
+backend-build:
+  stage: build
+  tags: [docker]
+  needs: [backend-check]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+  script:
+    - test -n "$CI_REGISTRY" && test -n "$CI_REGISTRY_IMAGE"
+    - REGISTRY_HOST=$(printf '%s' "$CI_REGISTRY" | sed 's/:8090$//')
+    - REGISTRY_IMAGE=$(printf '%s' "$CI_REGISTRY_IMAGE" | sed 's/:8090\//\//')
+    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$CI_REGISTRY_USER" --password-stdin
+    - docker build --build-arg BUILD_VERSION="$CI_COMMIT_SHORT_SHA" -t "$REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" -t "$REGISTRY_IMAGE:dev" .
+    - docker push "$REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - docker push "$REGISTRY_IMAGE:dev"

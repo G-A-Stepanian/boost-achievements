@@ -1,0 +1,42 @@
+{
+  "source": "Каталог Boost ",
+  "purpose": "Локальные данные для подготовки каталога. Не отправлять в общий Registry без согласования.",
+  "achievements": [
+    {
+      "object_code": "boost_first_step",
+      "name": "Первый шаг",
+      "description": "Выдаётся за первое выполненное задание",
+      "ui_status": "active"
+    },
+    {
+      "object_code": "boost_on_time",
+      "name": "Точно в срок",
+      "description": "Три задачи подряд сданы в срок",
+      "ui_status": "active"
+    },
+    {
+      "object_code": "boost_team_player",
+      "name": "Командный игрок",
+      "description": "Подтверждённый вклад в результат команды",
+      "ui_status": "active"
+    },
+    {
+      "object_code": "boost_quality_mark",
+      "name": "Знак качества",
+      "description": "Работа принята без существенных доработок",
+      "ui_status": "active"
+    },
+    {
+      "object_code": "boost_idea_generator",
+      "name": "Генератор идей",
+      "description": "Идея принята командой или куратором",
+      "ui_status": "draft"
+    },
+    {
+      "object_code": "boost_fast_start",
+      "name": "Стартовый рывок",
+      "description": "Быстрый старт в первую неделю",
+      "ui_status": "draft"
+    }
+  ]
+}

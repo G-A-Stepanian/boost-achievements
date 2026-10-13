@@ -1,0 +1,8 @@
+debug_mode: DEV
+permissions:
+  get_achievements: AUTHORIZED
+  get_achievement: AUTHORIZED
+  create_achievement: AUTHORIZED
+  view_achievement_awards: AUTHORIZED
+  issue_achievement_award: AUTHORIZED
+groups: {}
