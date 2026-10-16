@@ -86,8 +86,9 @@ deploy-test:
       test -n "$GATE_KEY"
       test -n "$HOST_KEY"
       test -f "$SSH_CONF"
-      test -f "$ENV_FILE"
-      test -f "$AUTH_FILE"
+      test -f "${ENV_FILE:?Не задан ENV_FILE}"
+      AUTH_SOURCE="${AUTH_FILE:-auth.example.yml}"
+      test -f "$AUTH_SOURCE"
       test -n "$CI_REGISTRY"
       test -n "$CI_REGISTRY_IMAGE"
       test -n "$CI_REGISTRY_USER"
@@ -106,8 +107,11 @@ deploy-test:
       sed -e "s/{{SERVICE_DOMAIN}}/$SERVICE_DOMAIN/g" -e "s/{{SERVICE_IP}}/$SERVICE_IP/g" deploy/nginx-template.conf > .deploy-tmp/nginx.conf
       printf 'IMAGE=%s\nCONTAINER_NAME=%s\nPORT=%s\n' "$REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" "$CI_PROJECT_PATH_SLUG" "$SERVICE_IP:8080" > .deploy-tmp/.env
       cp "$ENV_FILE" .deploy-tmp/.service.env
+      grep -Eq '^SERVICE_REGISTRY_URL=https?://.+' .deploy-tmp/.service.env
+      grep -Eq '^USER_PROFILES_API_URL=https?://.+' .deploy-tmp/.service.env
+      grep -Eq '^CORPORATION_API_URL=https?://.+' .deploy-tmp/.service.env
       printf '\nENVIRONMENT=DEV\nAUTH_ENABLED=true\nAUTH_PATH=/config/auth.yml\n' >> .deploy-tmp/.service.env
-      cp "$AUTH_FILE" .deploy-tmp/auth.yml
+      cp "$AUTH_SOURCE" .deploy-tmp/auth.yml
       chmod 600 .deploy-tmp/.env .deploy-tmp/.service.env .deploy-tmp/auth.yml
 
       ssh -F "$SSH_CONF" deploy.host "mkdir -p '$PROJECT_DIR'"
