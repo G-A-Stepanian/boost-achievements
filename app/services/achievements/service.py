@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import Request
 
 from app.config import settings
+from app.exceptions.main_exceptions import NotFoundException
 from app.libs.auth.token import token_info
 from app.schemas.base.token_schemas import TokenInfo
 from app.schemas.achievement import (
@@ -10,6 +11,7 @@ from app.schemas.achievement import (
     AchievementCreate,
     AchievementCreateRequest,
     AchievementList,
+    AchievementPatch,
 )
 from app.services.registry.achievement_client import (
     AchievementRegistryClient,
@@ -64,7 +66,11 @@ class AchievementService:
         request: Request,
         achievement_id: UUID,
     ) -> Achievement:
-        return await self.registry_client.get(request, achievement_id)
+        context = self._token_context(request)
+        achievement = await self.registry_client.get(request, achievement_id)
+        if achievement.project_id != context.project_id:
+            raise NotFoundException(message="Ачивка не найдена в проекте")
+        return achievement
 
     async def create(
         self,
@@ -80,6 +86,24 @@ class AchievementService:
         )
 
         return await self.registry_client.create(request, registry_payload)
+
+    async def patch(
+        self, request: Request, achievement_id: UUID, payload: AchievementPatch
+    ) -> Achievement:
+        context = self._token_context(request)
+        current = await self.registry_client.get(request, achievement_id)
+        if current.project_id != context.project_id:
+            raise NotFoundException(message="Ачивка не найдена в проекте")
+        # Сохраняем неизменённые данные и системные поля Registry.
+        updates = payload.model_dump(exclude_none=True)
+        if payload.data is not None:
+            updates["data"] = {**(current.data or {}), **payload.data}
+        if payload.meta is not None:
+            current_meta = current.meta
+            original_meta = current_meta.model_dump(exclude_none=True) if hasattr(current_meta, "model_dump") else (current_meta or {})
+            updates["meta"] = {**original_meta, **payload.meta}
+        patch_payload = AchievementPatch.model_validate(updates)
+        return await self.registry_client.patch(request, achievement_id, patch_payload)
 
 
 achievement_service = AchievementService()

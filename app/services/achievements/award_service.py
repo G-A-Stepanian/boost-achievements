@@ -11,7 +11,7 @@ from app.exceptions.main_exceptions import (
 from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
     IncorrectFormatInRegistryException,
 )
-from app.libs.auth.schema import AccessLevel
+from app.libs.auth.schema import AccessLevel, DebugMode
 from app.libs.auth.token import token_info
 from app.schemas.achievement_award import (
     AchievementAwardCreate,
@@ -24,17 +24,32 @@ from app.services.corporation.client import CorporationClient, corporation_clien
 
 
 class AchievementAwardService:
+    @staticmethod
+    def _access_configured(request: Request, permission: str) -> bool:
+        if not settings.AUTH_ENABLED:
+            return False
+
+        config = getattr(request.app.state, "auth_config", None)
+        if config is None:
+            return False
+
+        level = config.permissions.get(permission)
+        if level == AccessLevel.GRANTED:
+            return True
+
+        return (
+            level == AccessLevel.AUTHORIZED
+            and config.debug_mode == DebugMode.DEV
+            and settings.ENVIRONMENT.lower() in {"local", "dev"}
+        )
+
     def __init__(self, corporation: CorporationClient | None = None):
         self.corporation = corporation or corporation_client
 
     @staticmethod
     def authorization_context(request: Request):
-        # Даже в DEV метод выдачи требует явного правила GRANTED.
-        auth_config = getattr(request.app.state, "auth_config", None)
-        if (
-            not settings.AUTH_ENABLED
-            or auth_config is None
-            or auth_config.permissions.get("issue_achievement_award") != AccessLevel.GRANTED
+        if not AchievementAwardService._access_configured(
+            request, "issue_achievement_award"
         ):
             raise ForbiddenException(message="Выдача ачивок не настроена")
 
@@ -55,12 +70,7 @@ class AchievementAwardService:
     async def list(
         self, request: Request, *, achievement_id: UUID | None = None
     ) -> AchievementAwardList:
-        auth_config = getattr(request.app.state, "auth_config", None)
-        if (
-            not settings.AUTH_ENABLED
-            or auth_config is None
-            or auth_config.permissions.get("view_achievement_awards") != AccessLevel.GRANTED
-        ):
+        if not self._access_configured(request, "view_achievement_awards"):
             raise ForbiddenException(message="Просмотр истории выдач не настроен")
 
         # Проект и пользователь определяются только по проверенному JWT.
