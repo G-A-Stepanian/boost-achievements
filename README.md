@@ -1,8 +1,8 @@
 # Boost Achievements
 
-FastAPI-сервис управления достижениями Boost.
+FastAPI-сервис достижений Boost. Данные хранятся в Registry Планки, отдельная база данных не используется.
 
-## Запуск локально
+## Локальный запуск
 
 ```bash
 python3 -m venv venv
@@ -12,29 +12,28 @@ cp .env.example .env
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
 ```
 
-Укажите адреса интеграций в `.env`. При необходимости для локальной работы с Registry заполните `REGISTRY_BASIC_AUTH_USER` и `REGISTRY_BASIC_AUTH_PASSWORD`. На тестовом стенде Планки они не требуются.
-
-Swagger: `http://127.0.0.1:8001/docs`.
+Настройте интеграции в `.env`. API: `http://127.0.0.1:8001/docs`.
 
 ## API
 
-| Метод | Маршрут | Назначение |
-|---|---|---|
+| Метод | Путь | Назначение |
+| --- | --- | --- |
 | GET | `/achievements` | Каталог достижений |
 | GET | `/achievements/{achievement_id}` | Карточка достижения |
-| POST | `/achievements` | Создание достижения |
+| POST | `/achievements` | Создание |
+| PATCH | `/achievements/{achievement_id}` | Редактирование |
 | GET | `/achievement-awards` | История выдач |
-| POST | `/achievement-awards` | Выдача достижения |
+| POST | `/achievement-awards` | Выдача |
 
 ## Проверки
 
 ```bash
-python -m unittest discover -s tests -q
+AUTH_ENABLED=false python -m unittest discover -s tests -q
 ruff check --config ruff.toml app tests
 ```
 
-CI выполняет проверки для веток и публикует Docker-образ из `dev`. Серверный деплой не настроен.
+## Развёртывание
 
-## Конфигурация
+CI/CD: `init → test → build → deploy`. Сборка и развёртывание на тестовый стенд запускаются из ветки `dev`.
 
-Для серверного запуска включите `AUTH_ENABLED=true`, укажите `AUTH_PATH` и настройте JWT. Пример файла прав — `auth.example.yml`. Значения окружения и секреты не должны попадать в Git.
+Тестовый адрес: `https://boost.planka.skroy.ru`. Подробнее — [deploy/README.md](deploy/README.md).

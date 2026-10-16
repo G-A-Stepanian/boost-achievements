@@ -1,0 +1,16 @@
+services:
+  boost-achievements:
+    image: ${IMAGE:?Укажите IMAGE}
+    container_name: ${CONTAINER_NAME:?Укажите CONTAINER_NAME}
+    restart: unless-stopped
+    env_file:
+      - .service.env
+    volumes:
+      - ./auth.yml:/config/auth.yml:ro
+    ports:
+      - "${PORT:?Укажите PORT}:80"
+    logging:
+      driver: json-file
+      options:
+        max-size: "48m"
+        max-file: "3"

@@ -3,7 +3,12 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, status
 
 from app.libs.auth import validate_permissions
-from app.schemas.achievement import Achievement, AchievementCreateRequest, AchievementList
+from app.schemas.achievement import (
+    Achievement,
+    AchievementCreateRequest,
+    AchievementList,
+    AchievementPatch,
+)
 from app.services.achievements.service import achievement_service
 
 router = APIRouter(prefix="/achievements", tags=["Achievements"])
@@ -45,3 +50,11 @@ async def create_achievement(
     payload: AchievementCreateRequest,
 ) -> Achievement:
     return await achievement_service.create(request, payload)
+
+
+@router.patch("/{achievement_id}", response_model=Achievement)
+@validate_permissions("create_achievement")
+async def update_achievement(
+    request: Request, achievement_id: UUID, payload: AchievementPatch
+) -> Achievement:
+    return await achievement_service.patch(request, achievement_id, payload)
