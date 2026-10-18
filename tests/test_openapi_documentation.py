@@ -1,6 +1,9 @@
 """Документация Swagger не меняет контракт методов API."""
 
+import asyncio
 import unittest
+
+import httpx
 from copy import deepcopy
 
 from fastapi.openapi.utils import get_openapi
@@ -31,6 +34,22 @@ class OpenApiDocumentationTests(unittest.TestCase):
                     property_schema.pop("description", None)
 
         self.assertEqual(original, documented)
+
+    def test_info_hidden_from_swagger_but_route_still_available(self):
+        schema = app.openapi()
+        self.assertNotIn("/info", schema["paths"])
+        self.assertIn("/health", schema["paths"])
+
+        async def get_info():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                return await client.get("/info")
+
+        response = asyncio.run(get_info())
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("service", response.json())
 
     def test_examples_and_descriptions_are_visible(self):
         schema = app.openapi()
