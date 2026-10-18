@@ -10,6 +10,6 @@ async def get_health() -> Health:
     return Health()
 
 
-@router.get("/info", response_model=Info, summary="Получить информацию о сервисе")
+@router.get("/info", response_model=Info, summary="Получить информацию о сервисе", include_in_schema=False)
 async def get_info() -> Info:
     return Info()

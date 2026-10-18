@@ -6,7 +6,6 @@ from fastapi.openapi.utils import get_openapi
 
 METHODS = {
     ("get", "/health"): ("Проверить состояние сервиса", "Проверка доступности Backend Boost."),
-    ("get", "/info"): ("Получить информацию о сервисе", "Версия и окружение Backend Boost."),
     ("get", "/achievements"): ("Получить каталог ачивок", "Список ачивок из Registry Планки с фильтрацией и пагинацией."),
     ("get", "/achievements/{achievement_id}"): ("Получить ачивку", "Карточка ачивки по UUID. Данные возвращаются из Registry Планки."),
     ("post", "/achievements"): ("Создать ачивку", "Создаёт объект в Registry Планки. Бизнес-поля Boost передаются внутри `data`."),
@@ -88,12 +87,7 @@ def setup_openapi_docs(app: FastAPI) -> None:
         schema = get_openapi(
             title=app.title,
             version=app.version,
-            description=(
-                "API достижений Boost. Данные ачивок и выдач хранятся в Registry Планки, "
-                "файлы изображений — в Storage Планки. "
-                "Методы ачивок используют Bearer JWT Sigma и Project-ID. "
-                "Структура `data` расширяемая и не ограничена перечисленными примерами."
-            ),
+            description=None,
             routes=app.routes,
         )
         for (method, path), (summary, description) in METHODS.items():
