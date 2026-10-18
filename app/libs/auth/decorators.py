@@ -14,6 +14,13 @@ from .schema import AuthConfig, AccessLevel, DebugMode
 from .utils import get_user_auth_info, _has_permission, _is_access_denied, get_public_key
 
 
+def _deny(reason: str):
+    # Диагностические коды только на тесте, без токенов и идентификаторов.
+    if settings.ENVIRONMENT.upper() == "DEV":
+        raise ForbiddenException(code=f"AUTH_{reason}")
+    raise ForbiddenException
+
+
 #   Выполняется только при старте приложения
 def validate_permissions(permission_code: Union[str, Callable] = None):
     #   Если проверка отключена - возвращаем пустой декоратор
@@ -55,7 +62,7 @@ async def _check_access(func: Callable, permission_code: Optional[str], request:
 
     #   Проверяем доступ согласно логике DEV/PROD режимов
     if _is_access_denied(auth_config, access_level):
-        raise ForbiddenException
+        _deny("RULE_DENIED")
 
     #   В dev-режиме отсутствие ограничений означает, что метод открыт
     if access_level is None and auth_config.debug_mode == DebugMode.DEV:
@@ -65,14 +72,14 @@ async def _check_access(func: Callable, permission_code: Optional[str], request:
     if access_level != AccessLevel.OPEN:
         token = get_token_from_request(request)
         if not token:
-            raise ForbiddenException
+            _deny("TOKEN_MISSING")
 
         #   Требуются конкретные права пользователя (явные или через группы)
         user_auth_info = get_user_auth_info(token)
 
         #   Пытаются использовать токен, выданный в другом продукте
-        if user_auth_info.project_id and user_auth_info.project_id != request.headers.get('project-id'):
-            raise ForbiddenException
+        if user_auth_info.project_id and str(user_auth_info.project_id) != request.headers.get('project-id'):
+            _deny("PROJECT_MISMATCH")
 
     if access_level == AccessLevel.OPEN:
         #   Доступ открыт для всех - не требуется проверка
@@ -85,12 +92,11 @@ async def _check_access(func: Callable, permission_code: Optional[str], request:
     elif access_level == AccessLevel.GRANTED:
         validate_token(token, get_public_key(), settings.JWT_ALGORITHM)
         if not _has_permission(user_auth_info, permission_code, auth_config):
-            raise ForbiddenException
+            _deny("PERMISSION_MISSING")
 
     else:
         #   Пришло что-то непонятное. Вероятность нулевая (должно отвалиться на этапе чтения конфигов), но на всякий случай обработаем и ее
-        print(f"Unknown level {access_level}")
-        raise ForbiddenException
+        _deny("LEVEL_UNKNOWN")
 
     #   Вызываем оригинальную функцию
     return await func(request, *args, **kwargs)
