@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     REGISTRY_BASIC_AUTH_PASSWORD: str = ""
     USER_PROFILES_API_URL: str
     CORPORATION_API_URL: str
+    STORAGE_API_URL: str = "https://storage.skroy.ru"
 
     # Настройки http-клиента
     UHTTP_TIMEOUT: float = 20
