@@ -16,45 +16,21 @@ from .schema import AuthConfig, DebugMode, AccessLevel
 def parse_auth() -> AuthConfig:
     file_path = Path(settings.AUTH_PATH)
 
-    #   В прод-режиме должен существовать файл с конфигурацией
-    if not file_path.exists():
-        if settings.ENVIRONMENT == DebugMode.PROD:
-            raise FileNotFoundError(
-                f"Auth configuration file not found in {settings.ENVIRONMENT} mode: {settings.AUTH_PATH}.\n"
-                f"Service cannot start without security configuration."
-            )
-        else:
-            print(f"WARNING: Auth file not found at {settings.AUTH_PATH}. Using default settings.")
-            return AuthConfig(
-                debug_mode=DebugMode.PROD,
-                permissions={},
-                groups={}
-            )
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Auth configuration file not found: {settings.AUTH_PATH}")
 
     try:
         with open(file_path, 'r', encoding='utf-8') as f:
             data = yaml.safe_load(f) or {}
     except yaml.YAMLError as e:
-        if settings.ENVIRONMENT == DebugMode.PROD:
-            raise ValueError(f"Invalid YAML format in auth config: {e}")
-        else:
-            print(f"WARNING: Invalid auth config, using default settings. Error: {e}")
-            return AuthConfig(
-                debug_mode=DebugMode.PROD,
-                permissions={},
-                groups={}
-            )
+        raise ValueError("Invalid YAML format in auth config") from e
 
     #   Для безопасности считаем, что дефолтный режим - продуктив
     debug_mode_str = data.get('debug_mode', DebugMode.PROD).upper()
     try:
         debug_mode = DebugMode(debug_mode_str)
-    except ValueError:
-        if settings.ENVIRONMENT == DebugMode.PROD:
-            raise ValueError(f"Invalid debug mode: {debug_mode_str}")
-        else:
-            print(f"WARNING: Invalid debug mode '{debug_mode_str}', using {DebugMode.PROD}")
-            debug_mode = DebugMode.PROD
+    except ValueError as exc:
+        raise ValueError(f"Invalid debug mode: {debug_mode_str}") from exc
 
     #   Запрещаем на продуктивном режиме устанавливать иной режим через конфигурационный файл
     #   Даже не будем стартовать контейнер с сервисом
@@ -75,12 +51,10 @@ def parse_auth() -> AuthConfig:
 
         try:
             access_level = AccessLevel(access_level_str)
-        except ValueError:
-            if settings.ENVIRONMENT == DebugMode.PROD:
-                raise ValueError(f"Invalid access level '{access_level_str}' for method '{method_code}'")
-            else:
-                print(f"WARNING: Invalid access level '{access_level_str}' for method '{method_code}', skipping")
-                continue
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid access level '{access_level_str}' for method '{method_code}'"
+            ) from exc
 
         permissions[method_code] = access_level
 
@@ -119,19 +93,8 @@ def validate_auth_config_on_startup(auth_config: AuthConfig):
 
 #   Инициализация аутентификации в приложении
 def _init_auth(app: FastAPI):
-    try:
-        auth_config = parse_auth()
-        validate_auth_config_on_startup(auth_config)
-        app.state.auth_config = auth_config
-        print("✅ Authentication system initialized successfully")
-    except Exception as e:
-        if settings.ENVIRONMENT == DebugMode.PROD:
-            print(f"CRITICAL: Failed to initialize auth system: {e}")
-            raise
-        else:
-            print(f"❌ Auth system init failed, using safe defaults: {e}")
-            app.state.auth_config = AuthConfig(
-                debug_mode=DebugMode.PROD,
-                permissions={},
-                groups={}
-            )
+    # Без корректной конфигурации приложение не должно принимать запросы.
+    auth_config = parse_auth()
+    validate_auth_config_on_startup(auth_config)
+    app.state.auth_config = auth_config
+    print("✅ Authentication system initialized successfully")
