@@ -13,6 +13,7 @@ from app.libs.session_context import SessionContextMiddleware
 from app.libs.uhttp import HTTPClient
 from app.routers.achievements import router as achievements_router
 from app.routers.achievement_awards import router as awards_router
+from app.routers.achievement_images import router as images_router
 from app.routers.info import router as info_router
 from app.schemas.base.response_schemas import ExceptionDetail, ResponseDetail
 
@@ -47,6 +48,7 @@ app.add_middleware(SessionContextMiddleware)
 app.include_router(info_router)
 app.include_router(achievements_router)
 app.include_router(awards_router)
+app.include_router(images_router)
 
 origins = settings.ALLOWED_HOSTS.split()
 
