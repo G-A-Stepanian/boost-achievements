@@ -113,7 +113,9 @@ deploy-test:
       grep -Eq '^CORPORATION_API_URL=https?://.+' .deploy-tmp/.service.env
       printf '\nENVIRONMENT=DEV\nAUTH_ENABLED=true\nAUTH_PATH=/config/auth.yml\n' >> .deploy-tmp/.service.env
       cp auth.example.yml .deploy-tmp/auth.yml
-      chmod 600 .deploy-tmp/.env .deploy-tmp/.service.env .deploy-tmp/auth.yml
+      chmod 600 .deploy-tmp/.env .deploy-tmp/.service.env
+      # Контейнер запускается от cobra: конфигурация должна быть ему доступна на чтение.
+      chmod 644 .deploy-tmp/auth.yml
 
       ssh -F "$SSH_CONF" deploy.host "mkdir -p '$PROJECT_DIR'"
       rsync -az -e "ssh -F $SSH_CONF" .deploy-tmp/compose.yml .deploy-tmp/.env .deploy-tmp/.service.env .deploy-tmp/auth.yml deploy.host:"$PROJECT_DIR/"
