@@ -1,29 +1,134 @@
+"""HTTP API истории и выдачи ачивок.
+
+Роутер отвечает за маршрутизацию, проверку прав, журналирование
+и преобразование базовых исключений в доменные ошибки Boost.
+
+Предметные сервисные методы сохраняют прежние аргументы и результаты.
+Стандартный конверт формируется только на HTTP-границе.
+
+Проверки организации, получателя и идентичности администратора
+остаются в существующем прикладном сервисе.
+"""
+
 from uuid import UUID
 
 from fastapi import APIRouter, Request, status
 
-from app.libs.auth import validate_permissions
-from app.schemas.achievement_award import (
-    AchievementAward,
-    AchievementAwardCreate,
-    AchievementAwardList,
+from app.exceptions.service_exceptions import (
+    ACHIEVEMENT_AWARD_CODE_MAP,
+    ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
+    ACHIEVEMENT_AWARD_EXCEPTION_MAP,
 )
-from app.services.achievements.award_service import achievement_award_service
+from app.libs.auth import validate_permissions
+from app.libs.exceptions import raise_from_code
+from app.libs.nestorlog import nlog
+from app.schemas.achievement_award import AchievementAwardCreate
+from app.schemas.achievement_response_schemas import (
+    AchievementAwardResponse,
+    AchievementAwardsResponse,
+)
+from app.schemas.base.response_schemas import (
+    ResponseDetail,
+    ResponseInfo,
+)
+from app.services.achievements.award_service import (
+    achievement_award_service,
+)
 
-router = APIRouter(prefix="/achievement-awards", tags=["Achievement awards"])
+
+router = APIRouter(
+    prefix="/achievement-awards",
+    tags=["Achievement awards"],
+)
 
 
-@router.get("", response_model=AchievementAwardList)
+@router.get(
+    "",
+    response_model=AchievementAwardsResponse,
+    response_model_exclude_none=True,
+)
+@nlog(level="INFO")
 @validate_permissions("view_achievement_awards")
 async def get_achievement_awards(
-    request: Request, achievement_id: UUID | None = None
-) -> AchievementAwardList:
-    return await achievement_award_service.list(request, achievement_id=achievement_id)
+    request: Request,
+    achievement_id: UUID | None = None,
+) -> AchievementAwardsResponse:
+    """Получить историю выдач в стандартном конверте.
+
+    Фильтр ачивки передаётся сервису без изменений.
+
+    В data располагаются непосредственно факты выдачи.
+    info.count обозначает количество элементов текущего ответа.
+
+    Общее количество всей истории и параметры страниц здесь
+    не вычисляются: этот подшаг не добавляет сервису пагинацию
+    и не меняет способ получения данных из Registry.
+    """
+
+    try:
+        result = await achievement_award_service.list(
+            request,
+            achievement_id=achievement_id,
+        )
+    except Exception as exc:
+        raise_from_code(
+            exc,
+            ACHIEVEMENT_AWARD_CODE_MAP,
+            ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
+            ACHIEVEMENT_AWARD_EXCEPTION_MAP,
+        )
+
+    return AchievementAwardsResponse(
+        detail=ResponseDetail(
+            code="OK",
+            message="История выдач ачивок получена",
+        ),
+        data=result.results,
+        info=ResponseInfo(
+            count=len(result.results),
+        ),
+    )
 
 
-@router.post("", response_model=AchievementAward, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=AchievementAwardResponse,
+    response_model_exclude_none=True,
+    status_code=status.HTTP_201_CREATED,
+)
+@nlog(level="INFO")
 @validate_permissions("issue_achievement_award")
 async def issue_achievement_award(
-    request: Request, payload: AchievementAwardCreate
-) -> AchievementAward:
-    return await achievement_award_service.create(request, payload)
+    request: Request,
+    payload: AchievementAwardCreate,
+) -> AchievementAwardResponse:
+    """Выдать ачивку и вернуть созданный факт выдачи.
+
+    Входная схема не расширяется проектом или администратором:
+    эти значения по-прежнему определяет прикладной сервис.
+
+    HTTP 201 сохраняется. Один созданный объект помещается
+    в список data только после успешного выполнения операции.
+    """
+
+    try:
+        result = await achievement_award_service.create(
+            request,
+            payload,
+        )
+    except Exception as exc:
+        raise_from_code(
+            exc,
+            ACHIEVEMENT_AWARD_CODE_MAP,
+            ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
+            ACHIEVEMENT_AWARD_EXCEPTION_MAP,
+        )
+
+    return AchievementAwardResponse(
+        detail=ResponseDetail(
+            code="OK",
+            message="Ачивка успешно выдана",
+        ),
+        data=[result],
+        info=ResponseInfo(),
+    )

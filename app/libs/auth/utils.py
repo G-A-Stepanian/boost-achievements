@@ -2,8 +2,12 @@
 Вспомогательные функции для системы аутентификации
 """
 from typing import Dict, Set, Optional
-from token_sub_info.get_info import get_all_info
-from token_sub_info.utils import get_token_from_request
+from .jwt_helpers import (
+    get_all_info,
+    get_token_from_request,
+    get_service_values,
+    normalize_public_key,
+)
 
 from app.config import settings
 
@@ -11,10 +15,10 @@ from .schema import AuthConfig, UserAuthInfo, AccessLevel, DebugMode
 
 #   Получение публичного ключа в формате, в которым мы храним подобные ключи
 def get_public_key() -> bytes:
-    return settings.ACCESS_TOKEN_PUBLIC_KEY.replace("\\n", "\n").encode()
+    """Используем единую нормализацию публичного ключа."""
+    return normalize_public_key()
 
 
-#   Проверяет, запрещен ли доступ согласно общим правилам окружений
 def _is_access_denied(auth_config: AuthConfig, access_level: Optional[AccessLevel]) -> bool:
     # Случай 1: Метод явно заблокирован
     if access_level == AccessLevel.BLOCKED:
@@ -76,18 +80,10 @@ def get_user_project(token_data: dict):
 
 #   Службная функция для перевода прав/групп в формат множества
 def get_service_data(all_data):
-    explicit_data = set()
-    if all_data and settings.SERVICE_NAME in all_data:
-        service_data = all_data[settings.SERVICE_NAME]
-        if isinstance(service_data, list):
-            explicit_data = set(service_data)
-        elif isinstance(service_data, dict):
-            explicit_data = set(service_data.keys())
-
-    return explicit_data
+    """Принимаем только массив строк для текущего сервиса."""
+    return get_service_values(all_data)
 
 
-#   Получение всех прав пользователя в данном сервисе
 def get_all_permissions(auth_config: AuthConfig, user_auth_info: UserAuthInfo) -> UserAuthInfo:
     _permissions = set(user_auth_info.user_permissions)
     for group_name in user_auth_info.groups:

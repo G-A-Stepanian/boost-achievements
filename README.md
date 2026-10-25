@@ -1,6 +1,33 @@
 # Boost Achievements
 
-FastAPI-сервис достижений Boost. Данные хранятся в Registry Планки, отдельная база данных не используется.
+FastAPI-сервис достижений модуля Boost.
+
+Данные достижений и фактов выдачи хранятся в Registry Планки.  
+Сервис не использует собственную базу данных.
+
+## Возможности
+
+- Получение каталога достижений с фильтрацией и пагинацией.
+- Получение карточки достижения по идентификатору.
+- Создание и частичное обновление достижений.
+- Логическое удаление достижения через установку `meta.status = inactive`.
+- Загрузка изображения достижения в Storage Планки.
+- Прикрепление загруженного изображения к достижению.
+- Выдача достижения сотруднику организации.
+- Получение истории выдач достижений.
+
+## Технологии
+
+- Python 3.12
+- FastAPI
+- Pydantic
+- HTTPX
+- Uvicorn
+- Registry Планки
+- Storage Планки
+- Цербер
+- Центр пользователей
+- Corporation
 
 ## Локальный запуск
 
@@ -10,30 +37,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
-```
 
-Настройте интеграции в `.env`. API: `http://127.0.0.1:8001/docs`.
+##Депло
 
-## API
-
-| Метод | Путь | Назначение |
-| --- | --- | --- |
-| GET | `/achievements` | Каталог достижений |
-| GET | `/achievements/{achievement_id}` | Карточка достижения |
-| POST | `/achievements` | Создание |
-| PATCH | `/achievements/{achievement_id}` | Редактирование |
-| GET | `/achievement-awards` | История выдач |
-| POST | `/achievement-awards` | Выдача |
-
-## Проверки
-
-```bash
-AUTH_ENABLED=false python -m unittest discover -s tests -q
-ruff check --config ruff.toml app tests
-```
-
-## Развёртывание
-
-CI/CD: `init → test → build → deploy`. Сборка и развёртывание на тестовый стенд запускаются из ветки `dev`.
-
-Тестовый адрес: `https://boost.planka.skroy.ru`. Подробнее — [deploy/README.md](deploy/README.md).
+К ДЕПЛОЮ И ИНТЕГРАЦИИ С FRONTEND ЕЩЕ НЕ ГОТОВ

@@ -5,7 +5,7 @@ from functools import wraps
 from typing import Optional, Union, Callable
 
 from starlette.requests import Request
-from token_sub_info.utils import get_token_from_request, validate_token
+from .jwt_helpers import get_token_from_request, validate_token
 
 from app.config import settings
 from app.exceptions.main_exceptions import ForbiddenException
