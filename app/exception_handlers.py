@@ -1,18 +1,4 @@
-"""Глобальные обработчики ошибок FastAPI.
-
-Обработчики используют единый формат ошибок:
-
-{
-    "detail": {
-        "code": "DOMAIN_CODE",
-        "message": "Понятное сообщение"
-    }
-}
-
-Доменные и базовые ServiceException возвращают свой HTTP-статус.
-Ответы на непредвиденные ошибки и ошибки валидации
-не содержат исходных входных данных.
-"""
+"""Глобальные обработчики ошибок FastAPI."""
 
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
@@ -27,12 +13,23 @@ from app.schemas.base.response_schemas import (
 )
 
 
+
+def error_envelope(code: str, message: str) -> dict:
+    return jsonable_encoder(
+        ExceptionDetail(
+            detail=ResponseDetail(
+                code=code,
+                message=message,
+            ),
+        ),
+    )
+
+
+
 async def service_exception_handler(
     request: Request,
     exc: ServiceException,
 ) -> JSONResponse:
-    """Возвращает ошибку сервиса в едином формате."""
-
     detail = exc.detail
     code = detail.get("code") if isinstance(detail, dict) else None
     message = (
@@ -43,13 +40,9 @@ async def service_exception_handler(
 
     return JSONResponse(
         status_code=exc.status_code,
-        content=jsonable_encoder(
-            ExceptionDetail(
-                detail=ResponseDetail(
-                    code=code,
-                    message=message,
-                ),
-            ),
+        content=error_envelope(
+            code or "SERVICE_ERROR",
+            message or "Ошибка сервиса",
         ),
     )
 
@@ -58,8 +51,6 @@ async def unexpected_exception_handler(
     request: Request,
     exc: Exception,
 ) -> JSONResponse:
-    """Логирует непредвиденную ошибку и возвращает безопасный ответ."""
-
     nestor.error(
         f"Unhandled exception: {request.method} {request.url.path}; "
         f"error={exc.__class__.__name__}: {exc}",
@@ -67,13 +58,9 @@ async def unexpected_exception_handler(
 
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content=jsonable_encoder(
-            ExceptionDetail(
-                detail=ResponseDetail(
-                    code="INTERNAL_SERVER_ERROR",
-                    message="Внутренняя ошибка компонентов сервера",
-                ),
-            ),
+        content=error_envelope(
+            "INTERNAL_SERVER_ERROR",
+            "Внутренняя ошибка компонентов сервера",
         ),
     )
 
@@ -82,24 +69,16 @@ async def request_validation_exception_handler(
     request: Request,
     exc: RequestValidationError,
 ) -> JSONResponse:
-    """Возвращает ошибку валидации без исходных входных данных."""
-
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
-        content=jsonable_encoder(
-            ExceptionDetail(
-                detail=ResponseDetail(
-                    code="BAD_REQUEST",
-                    message="Ошибка форматного контроля входных данных",
-                ),
-            ),
+        content=error_envelope(
+            "BAD_REQUEST",
+            "Ошибка форматного контроля входных данных",
         ),
     )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    """Регистрирует глобальные обработчики ошибок приложения."""
-
     app.add_exception_handler(
         ServiceException,
         service_exception_handler,
