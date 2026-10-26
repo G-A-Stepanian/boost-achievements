@@ -1,6 +1,8 @@
 """Клиент Registry для выдач ачивок.
 
-Клиент создаёт факты выдачи и читает историю выдач.
+Клиент создаёт факты выдачи, читает историю, получает запись по ID
+и физически удаляет факт выдачи.
+
 Ответы Registry строго сверяются с запросом и фильтрами,
 чтобы не принять чужую или противоречивую запись.
 """
@@ -31,7 +33,6 @@ class AwardRegistryClient:
     @staticmethod
     def _validate_award(data: Any) -> RegistryAwardResult:
         """Преобразует ответ Registry в схему факта выдачи."""
-
         try:
             return RegistryAwardResult.model_validate(data)
         except ValidationError as exc:
@@ -44,14 +45,7 @@ class AwardRegistryClient:
         project_id: UUID,
         achievement_id: UUID | None,
     ) -> list[RegistryAwardResult]:
-        """Преобразует и проверяет список фактов выдачи.
-
-        Фильтры Registry не заменяют локальную проверку:
-        каждая запись должна относиться к запрошенному проекту,
-        иметь корректный object_type и, при наличии фильтра,
-        указывать запрошенную ачивку.
-        """
-
+        """Преобразует и проверяет список фактов выдачи."""
         try:
             rows = data if isinstance(data, list) else data["results"]
 
@@ -90,6 +84,7 @@ class AwardRegistryClient:
         granted_by: UUID,
         reason: str | None = None,
     ) -> RegistryAwardResult:
+        """Создаёт факт выдачи ачивки в Registry."""
         award_id = uuid4()
         object_code = f"boost_award_{award_id.hex}"
 
@@ -119,7 +114,6 @@ class AwardRegistryClient:
         award = self._validate_award(result)
         data = award.data
 
-        # Сверяем ответ с запросом, чтобы не подтвердить чужую выдачу.
         if (
             award.project_id != project_id
             or award.object_type != "boost_achievement_award"
@@ -140,6 +134,7 @@ class AwardRegistryClient:
         project_id: UUID,
         achievement_id: UUID | None = None,
     ) -> list[RegistryAwardResult]:
+        """Читает историю выдач по проекту или одной ачивке."""
         params = {
             "project_id": str(project_id),
             "object_type": "boost_achievement_award",
@@ -162,6 +157,46 @@ class AwardRegistryClient:
             data,
             project_id=project_id,
             achievement_id=achievement_id,
+        )
+
+    async def get_by_id(
+        self,
+        request: Request,
+        *,
+        award_id: UUID,
+    ) -> RegistryAwardResult | None:
+        """Получает один факт выдачи по идентификатору.
+
+        Возвращает None, если Registry отдает отсутствие объекта.
+        """
+        try:
+            data = await interact_with_registry(
+                request=request,
+                method=Method.GET,
+                registry_url=self.base_url,
+                registry_name=f"result/{award_id}",
+                active_records=False,
+                timeout=Timeout.MEDIUM,
+            )
+        except Exception:
+            return None
+
+        return self._validate_award(data)
+
+    async def delete(
+        self,
+        request: Request,
+        *,
+        award_id: UUID,
+    ) -> None:
+        """Физически удаляет факт выдачи ачивки из Registry."""
+        await interact_with_registry(
+            request=request,
+            method=Method.DELETE,
+            registry_url=self.base_url,
+            registry_name=f"result/{award_id}",
+            active_records=False,
+            timeout=Timeout.MEDIUM,
         )
 
 

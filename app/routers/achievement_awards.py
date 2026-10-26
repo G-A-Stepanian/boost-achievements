@@ -1,4 +1,4 @@
-"""HTTP API истории и выдачи ачивок.
+"""HTTP API истории, выдачи и удаления ачивок.
 
 Роутер отвечает за маршрутизацию, проверку прав, журналирование
 и преобразование базовых исключений в доменные ошибки Boost.
@@ -30,6 +30,7 @@ from app.schemas.achievement_response_schemas import (
 from app.schemas.base.response_schemas import (
     ResponseDetail,
     ResponseInfo,
+    SuccessfulResponse,
 )
 from app.services.achievements.award_service import (
     achievement_award_service,
@@ -130,5 +131,49 @@ async def issue_achievement_award(
             message="Ачивка успешно выдана",
         ),
         data=[result],
+        info=ResponseInfo(),
+    )
+
+
+@router.delete(
+    "/{award_id}",
+    response_model=SuccessfulResponse,
+    response_model_exclude_none=True,
+)
+@nlog(level="INFO")
+@validate_permissions("delete_achievement_award")
+async def delete_achievement_award(
+    request: Request,
+    award_id: UUID,
+) -> SuccessfulResponse:
+    """Физически удалить факт выдачи ачивки из Registry.
+
+    Этот маршрут не изменяет историю логически и не вводит
+    отдельный статус отмены. Если запись найдена и относится
+    к текущему проекту Boost, она удаляется физически.
+
+    В ответе возвращается стандартный успешный конверт
+    без предметных данных.
+    """
+
+    try:
+        await achievement_award_service.delete(
+            request,
+            award_id=award_id,
+        )
+    except Exception as exc:
+        raise_from_code(
+            exc,
+            ACHIEVEMENT_AWARD_CODE_MAP,
+            ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
+            ACHIEVEMENT_AWARD_EXCEPTION_MAP,
+        )
+
+    return SuccessfulResponse(
+        detail=ResponseDetail(
+            code="OK",
+            message="Выдача ачивки удалена",
+        ),
+        data=[],
         info=ResponseInfo(),
     )

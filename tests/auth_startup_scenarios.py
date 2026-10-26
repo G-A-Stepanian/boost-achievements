@@ -180,7 +180,9 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
             "upload_achievement_image": AccessLevel.GRANTED,
             "view_achievement_awards": AccessLevel.GRANTED,
             "issue_achievement_award": AccessLevel.GRANTED,
+            "delete_achievement_award": AccessLevel.GRANTED,
         }
+
 
         with patch.object(
             settings,
