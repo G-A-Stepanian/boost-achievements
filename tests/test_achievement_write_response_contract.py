@@ -1,9 +1,12 @@
 """HTTP-контракт создания и изменения ачивок.
 
-Запускать с AUTH_ENABLED=false.
-
-Тесты используют действующий роутер и подменяют только его
+Тесты используют действующий роутер и подменяют его
 сервисные методы. Внешние запросы и реальные записи не выполняются.
+
+Тестовое приложение получает собственную конфигурацию доступа:
+DEV с открытыми методами. Глобальные настройки авторизации
+не изменяются.
+
 Проверки настоящей авторизации остаются в отдельных наборах.
 """
 
@@ -18,6 +21,7 @@ from fastapi import FastAPI
 from app.config import settings
 from app.exception_handlers import register_exception_handlers
 from app.exceptions.achievement_exceptions import AchievementNotFound
+from app.libs.auth.schema import AuthConfig, DebugMode
 from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement import (
@@ -58,9 +62,8 @@ class AchievementWriteResponseContractTests(
             return_value=self.achievement,
         )
 
-        # create является служебным аргументом patch.multiple.
-        # Поэтому методы сервиса подменяются по одному через
-        # patch.object, где имя атрибута передаётся явно.
+        # create — служебный аргумент patch.multiple.
+        # Подменяем методы по отдельности через patch.object.
         create_patch = patch.object(
             router_module.achievement_service,
             "create",
@@ -77,8 +80,7 @@ class AchievementWriteResponseContractTests(
         update_patch.start()
         self.addCleanup(update_patch.stop)
 
-        # При ошибке подготовки тест должен остановиться до HTTP-запроса,
-        # а не случайно вызвать настоящую бизнес-операцию.
+        # Ошибка подготовки должна обнаруживаться до HTTP-запроса.
         self.assertIs(
             router_module.achievement_service.create,
             self.create_mock,
@@ -89,6 +91,15 @@ class AchievementWriteResponseContractTests(
         )
 
         self.app = FastAPI()
+
+        # Конфигурация действует только внутри этого приложения.
+        # Production-настройки и глобальный AUTH_ENABLED не меняются.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
@@ -99,7 +110,7 @@ class AchievementWriteResponseContractTests(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
                 app=self.app,
-                raise_app_exceptions=False,
+                raise_app_exceptions=True,
             ),
             base_url="http://test",
         ) as client:
@@ -259,7 +270,7 @@ class AchievementWriteResponseContractTests(
         self.patch_mock.assert_not_awaited()
 
     def test_openapi_documents_write_response_envelopes(self):
-        """OpenAPI должен сохранять HTTP-статусы и тип массива data."""
+        """OpenAPI сохраняет HTTP-статусы и тип массива data."""
 
         document = self.app.openapi()
 

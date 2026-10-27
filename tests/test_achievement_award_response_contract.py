@@ -1,12 +1,14 @@
 """HTTP-контракты истории и создания выдач ачивок.
 
-Запускать с AUTH_ENABLED=false.
-
 Тесты используют настоящий роутер и подменяют прикладные методы.
 Они не обращаются к Registry или сервису организаций.
 
+Тестовое приложение получает собственную конфигурацию доступа:
+DEV с открытыми методами. Глобальные настройки авторизации
+не изменяются.
+
 Проверки настоящей авторизации, получателя и администратора
-сохраняются в существующих наборах тестов.
+сохраняются в отдельных наборах тестов.
 """
 
 import importlib
@@ -20,6 +22,7 @@ from fastapi import FastAPI
 
 from app.config import settings
 from app.exception_handlers import register_exception_handlers
+from app.libs.auth.schema import AuthConfig, DebugMode
 from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement_award import (
@@ -77,9 +80,8 @@ class AchievementAwardResponseContractTests(
             return_value=self.award,
         )
 
-        # Отдельные patch.object обязательны: create является
-        # служебным аргументом patch.multiple, а не именем
-        # подменяемого метода при таком способе вызова.
+        # create — служебный аргумент patch.multiple.
+        # Методы подменяются по отдельности через patch.object.
         list_patch = patch.object(
             router_module.achievement_award_service,
             "list",
@@ -106,6 +108,15 @@ class AchievementAwardResponseContractTests(
         )
 
         self.app = FastAPI()
+
+        # Конфигурация действует только внутри этого приложения.
+        # Production-настройки и глобальный AUTH_ENABLED не меняются.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
@@ -116,7 +127,7 @@ class AchievementAwardResponseContractTests(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
                 app=self.app,
-                raise_app_exceptions=False,
+                raise_app_exceptions=True,
             ),
             base_url="http://test",
         ) as client:
@@ -204,11 +215,11 @@ class AchievementAwardResponseContractTests(
         self.create_mock.assert_not_awaited()
 
     async def test_empty_service_result_remains_empty_list(self):
-        """Упаковка не создаёт фиктивную запись для пустого результата.
+        """Пустой результат сервиса остаётся пустым списком.
 
         Проверяется только преобразование результата сервиса.
-        Этот тест не задаёт бизнес-правило обработки пустой
-        истории внутри самого прикладного сервиса.
+        Тест не задаёт бизнес-правило обработки пустой истории
+        внутри самого прикладного сервиса.
         """
 
         self.list_mock.return_value = AchievementAwardList(

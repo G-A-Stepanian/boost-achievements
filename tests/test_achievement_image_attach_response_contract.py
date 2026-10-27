@@ -1,12 +1,16 @@
 """HTTP-контракт привязки изображения к ачивке.
 
-Запускать с AUTH_ENABLED=false.
-
 Тесты проверяют HTTP-маршрут и форму ответа, подменяя прикладной
 метод attach_image. Они не обращаются к Storage или Registry.
 
-Существующие сервисные тесты test_achievement_image_attach.py
-сохраняются: новый набор дополняет их, а не заменяет.
+Тестовое приложение получает собственную конфигурацию доступа:
+DEV с открытыми методами. Глобальные настройки авторизации
+не изменяются.
+
+Сервисные тесты test_achievement_image_attach.py сохраняются:
+этот набор дополняет их, а не заменяет.
+
+Проверки настоящей авторизации остаются в отдельных наборах.
 """
 
 import importlib
@@ -20,6 +24,7 @@ from fastapi import FastAPI
 from app.config import settings
 from app.exception_handlers import register_exception_handlers
 from app.exceptions.achievement_exceptions import AchievementNotFound
+from app.libs.auth.schema import AuthConfig, DebugMode
 from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement import Achievement
@@ -79,6 +84,15 @@ class AchievementImageAttachResponseContractTests(
         self.addCleanup(attach_patch.stop)
 
         self.app = FastAPI()
+
+        # Конфигурация действует только внутри этого приложения.
+        # Production-настройки и глобальный AUTH_ENABLED не меняются.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
@@ -123,7 +137,7 @@ class AchievementImageAttachResponseContractTests(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
                 app=self.app,
-                raise_app_exceptions=False,
+                raise_app_exceptions=True,
             ),
             base_url="http://test",
         ) as client:
@@ -256,7 +270,7 @@ class AchievementImageAttachResponseContractTests(
         self.attach_mock.assert_not_awaited()
 
     def test_openapi_describes_achievement_response_and_multipart(self):
-        """Документация сохраняет multipart и описывает новый конверт."""
+        """Документация сохраняет multipart и описывает конверт."""
 
         document = self.app.openapi()
         operation = document["paths"][

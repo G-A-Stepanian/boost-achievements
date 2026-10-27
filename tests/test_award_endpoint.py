@@ -16,6 +16,7 @@ import httpx
 from app.libs.auth.schema import AccessLevel, AuthConfig, DebugMode
 from app.main import app
 from app.schemas.base.token_schemas import TokenInfo
+from app.config import settings
 
 
 class AwardDeleteEndpointTests(unittest.TestCase):
@@ -36,13 +37,25 @@ class AwardDeleteEndpointTests(unittest.TestCase):
 
     def test_delete_award_success(self):
         """Проверяет успешное удаление выдачи ачивки."""
-        app.state.auth_config = AuthConfig(
-            debug_mode=DebugMode.DEV,
-            permissions={
-                "delete_achievement_award": AccessLevel.AUTHORIZED,
+        enabled_patch = patch.object(settings, "AUTH_ENABLED", True)
+        enabled_patch.start()
+        self.addCleanup(enabled_patch.stop)
+
+        auth_patch = patch.dict(
+            app.state._state,
+            {
+                "auth_config": AuthConfig(
+                    debug_mode=DebugMode.DEV,
+                    permissions={
+                        "delete_achievement_award": AccessLevel.AUTHORIZED,
+                    },
+                    groups={},
+                ),
             },
-            groups={},
         )
+        auth_patch.start()
+        self.addCleanup(auth_patch.stop)
+
 
         async def scenario():
             transport = httpx.ASGITransport(app=app)

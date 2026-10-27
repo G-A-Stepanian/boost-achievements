@@ -1,13 +1,16 @@
-"""HTTP-контракт чтения ачивок после перехода на стандартный конверт.
+"""HTTP-контракт чтения ачивок.
 
-Запускать с AUTH_ENABLED=false: этот набор проверяет форму ответов,
-а проверки реальной авторизации остаются в отдельных тестах.
+Набор проверяет форму ответов реального роутера приложения.
+Предметные сервисы заменены моками: обращения к Registry
+и другим внешним API не выполняются.
 
-Используется существующий роутер приложения. Подменяются только
-сервисные методы чтения, поэтому обращения к Registry не выполняются.
+У тестового приложения явно задана изолированная конфигурация
+доступа DEV с открытыми методами. Это позволяет проверять
+HTTP-контракт независимо от значения AUTH_ENABLED при импорте
+роутера.
 
-До подключения новых схем к GET-маршрутам проверки успешных ответов
-должны завершаться ошибками: они фиксируют целевой контракт.
+Проверки JWT, прав доступа и production-конфигурации выполняются
+в отдельных тестах авторизации.
 """
 
 import importlib
@@ -21,6 +24,7 @@ from fastapi import FastAPI
 from app.config import settings
 from app.exception_handlers import register_exception_handlers
 from app.exceptions.achievement_exceptions import AchievementNotFound
+from app.libs.auth.schema import AuthConfig, DebugMode
 from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement import Achievement, AchievementList
@@ -78,26 +82,27 @@ class AchievementReadResponseContractTests(
         service_patch.start()
         self.addCleanup(service_patch.stop)
 
-        settings_patch = patch.object(
-            settings,
-            "AUTH_ENABLED",
-            False,
-        )
-        settings_patch.start()
-        self.addCleanup(settings_patch.stop)
-
         self.app = FastAPI()
+
+        # Конфигурация принадлежит только этому тестовому приложению.
+        # Production-настройки и глобальный AUTH_ENABLED не меняются.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
 
     async def get(self, path, *, params=None):
-        """Выполняет HTTP-запрос без запуска внешних интеграций."""
+        """Выполняет HTTP-запрос без внешних интеграций."""
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
                 app=self.app,
-                raise_app_exceptions=False,
+                raise_app_exceptions=True,
             ),
             base_url="http://test",
         ) as client:
@@ -239,7 +244,7 @@ class AchievementReadResponseContractTests(
         self.list_mock.assert_not_awaited()
 
     async def test_missing_card_keeps_domain_error_without_data(self):
-        """Ошибка не превращается в успешный конверт с пустым списком."""
+        """Ошибка не превращается в успешный ответ с пустым списком."""
 
         self.get_mock.side_effect = AchievementNotFound()
 
@@ -263,7 +268,7 @@ class AchievementReadResponseContractTests(
         self.get_mock.assert_awaited_once()
 
     async def test_invalid_catalog_limit_does_not_call_service(self):
-        """Форматный контроль параметров остаётся перед сервисом."""
+        """Проверка параметров остаётся перед вызовом сервиса."""
 
         response = await self.get(
             "/achievements",
@@ -283,7 +288,7 @@ class AchievementReadResponseContractTests(
         self.get_mock.assert_not_awaited()
 
     def test_openapi_uses_standard_read_response_models(self):
-        """Документация должна описывать тот же конверт, что и HTTP."""
+        """Документация описывает тот же конверт, что и HTTP."""
 
         document = self.app.openapi()
 
