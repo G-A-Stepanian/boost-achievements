@@ -176,11 +176,11 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
             "get_health": AccessLevel.OPEN,
             "get_achievements": AccessLevel.AUTHORIZED,
             "get_achievement": AccessLevel.AUTHORIZED,
-            "create_achievement": AccessLevel.GRANTED,
-            "upload_achievement_image": AccessLevel.GRANTED,
-            "view_achievement_awards": AccessLevel.GRANTED,
-            "issue_achievement_award": AccessLevel.GRANTED,
-            "delete_achievement_award": AccessLevel.GRANTED,
+            "create_achievement": AccessLevel.AUTHORIZED,
+            "upload_achievement_image": AccessLevel.AUTHORIZED,
+            "view_achievement_awards": AccessLevel.AUTHORIZED,
+            "issue_achievement_award": AccessLevel.AUTHORIZED,
+            "delete_achievement_award": AccessLevel.AUTHORIZED,
         }
 
 

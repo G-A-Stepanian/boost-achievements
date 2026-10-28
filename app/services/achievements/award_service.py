@@ -19,7 +19,7 @@ from app.exceptions.main_exceptions import (
 from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
     IncorrectFormatInRegistryException,
 )
-from app.libs.auth.schema import AccessLevel, DebugMode
+from app.libs.auth.schema import AccessLevel
 from app.libs.auth.token import token_info
 from app.schemas.achievement_award import (
     AchievementAwardCreate,
@@ -53,9 +53,12 @@ class AchievementAwardService:
         """
         Проверяет, разрешает ли конфигурация выполнение операции.
 
-        Пользовательские разрешения JWT проверяются декоратором маршрута.
-        При отключённой авторизации операции остаются запрещены:
-        сервис не должен подставлять фиктивную личность пользователя.
+        AUTHORIZED требует авторизации в декораторе маршрута.
+        GRANTED дополнительно требует пользовательского права.
+
+        Оба уровня допускаются независимо от debug_mode и окружения.
+        OPEN, отсутствие правила и отключённая авторизация
+        для операций с выдачами не допускаются.
         """
         if not settings.AUTH_ENABLED:
             return False
@@ -66,15 +69,10 @@ class AchievementAwardService:
 
         level = config.permissions.get(permission)
 
-        if level == AccessLevel.GRANTED:
-            return True
-
-        # Существующее исключение для локальной разработки.
-        return (
-            level == AccessLevel.AUTHORIZED
-            and config.debug_mode == DebugMode.DEV
-            and settings.ENVIRONMENT.lower() in {"local", "dev"}
-        )
+        return level in {
+            AccessLevel.AUTHORIZED,
+            AccessLevel.GRANTED,
+        }
 
     @staticmethod
     def authorization_context(
