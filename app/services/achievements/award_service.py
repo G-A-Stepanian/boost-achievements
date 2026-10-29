@@ -127,12 +127,24 @@ class AchievementAwardService:
         request: Request,
         *,
         achievement_id: UUID | None = None,
+        employee_id: UUID | None = None,
     ) -> AchievementAwardList:
         """
         Возвращает историю выдач проекта.
 
-        Необязательный achievement_id ограничивает историю одной ачивкой.
-        Сортировка выполняется по времени выдачи: сначала новые записи.
+        Необязательный achievement_id ограничивает исходную
+        выборку одной ачивкой.
+
+        employee_id ограничивает полученные записи профилем
+        получателя. Фильтр применяется до сортировки
+        и вычисления count.
+
+        Сортировка выполняется по времени выдачи:
+        сначала новые записи.
+
+        Полнота исходной выборки определяется существующим
+        Registry-клиентом. Обход страниц Registry здесь
+        не добавляется.
         """
         if not self._access_configured(request, "view_achievement_awards"):
             raise ForbiddenException(
@@ -157,6 +169,13 @@ class AchievementAwardService:
             awards = [to_achievement_award(result) for result in results]
         except (ValueError, TypeError, KeyError):
             raise IncorrectFormatInRegistryException() from None
+
+        if employee_id is not None:
+            awards = [
+                award
+                for award in awards
+                if str(award.employee_id) == str(employee_id)
+            ]
 
         awards.sort(key=lambda item: item.granted_at, reverse=True)
 
