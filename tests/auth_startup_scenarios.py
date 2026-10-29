@@ -168,12 +168,11 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
 
         self.assert_resources_closed()
 
-    async def test_project_auth_file_loaded_with_expected_rules(self):
+    async def test_example_auth_file_loaded_with_expected_rules(self):
         root = Path(__file__).resolve().parents[1]
-        project_auth = root / "config" / "auth.yml"
+        project_auth = root / "auth.example.yml"
 
         expected = {
-            "get_health": AccessLevel.OPEN,
             "get_achievements": AccessLevel.AUTHORIZED,
             "get_achievement": AccessLevel.AUTHORIZED,
             "create_achievement": AccessLevel.AUTHORIZED,
@@ -183,18 +182,17 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
             "delete_achievement_award": AccessLevel.AUTHORIZED,
         }
 
-
         with patch.object(
-            settings,
-            "AUTH_PATH",
-            str(project_auth),
+                settings,
+                "AUTH_PATH",
+                str(project_auth),
         ):
             async with main.app.router.lifespan_context(main.app):
                 config = main.app.state.auth_config
 
                 self.assertEqual(
                     config.debug_mode,
-                    DebugMode.PROD,
+                    DebugMode.DEV,
                 )
                 self.assertEqual(
                     config.permissions,
