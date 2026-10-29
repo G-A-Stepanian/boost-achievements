@@ -194,7 +194,7 @@ class AchievementAwardResponseContractTests(
         self.list_mock.assert_awaited_once()
         self.assertEqual(
             self.list_mock.await_args.kwargs,
-            {"achievement_id": None},
+            {"achievement_id": None, "employee_id": None},
         )
         self.create_mock.assert_not_awaited()
 
@@ -210,7 +210,11 @@ class AchievementAwardResponseContractTests(
         self.list_mock.assert_awaited_once()
         self.assertEqual(
             self.list_mock.await_args.kwargs,
-            {"achievement_id": self.achievement_id},
+            {
+                "achievement_id": self.achievement_id,
+                "employee_id": None,
+            },
+
         )
         self.create_mock.assert_not_awaited()
 

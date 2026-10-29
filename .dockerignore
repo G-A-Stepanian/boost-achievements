@@ -382,3 +382,8 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/windows,linux,git,python,pycharm+all,venv,dotenv,vim
+
+# Local environment files and diagnostic output
+.env.*
+!.env.example
+award-tests-current.txt

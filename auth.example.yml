@@ -6,4 +6,5 @@ permissions:
   upload_achievement_image: AUTHORIZED
   view_achievement_awards: AUTHORIZED
   issue_achievement_award: AUTHORIZED
+  delete_achievement_award: AUTHORIZED
 groups: {}
