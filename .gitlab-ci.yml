@@ -106,7 +106,7 @@ deploy-test:
       mkdir -p .deploy-tmp
       cp deploy/compose.yml .deploy-tmp/compose.yml
       sed -e "s/{{SERVICE_DOMAIN}}/$SERVICE_DOMAIN/g" -e "s/{{SERVICE_IP}}/$SERVICE_IP/g" deploy/nginx-template.conf > .deploy-tmp/nginx.conf
-      printf 'IMAGE=%s\nCONTAINER_NAME=%s\nPORT=%s\n' "$REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" "$CI_PROJECT_PATH_SLUG" "$SERVICE_IP:8080" > .deploy-tmp/.env
+      printf 'IMAGE=%s\nCONTAINER_NAME=%s\nPORT=%s\n' "$REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" "boost-achievements "$SERVICE_IP:8080" > .deploy-tmp/.env
       cp "$ENV_FILE" .deploy-tmp/.service.env
       grep -Eq '^SERVICE_REGISTRY_URL=https?://.+' .deploy-tmp/.service.env
       grep -Eq '^USER_PROFILES_API_URL=https?://.+' .deploy-tmp/.service.env
