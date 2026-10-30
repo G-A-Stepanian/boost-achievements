@@ -3,12 +3,18 @@ services:
     image: ${IMAGE:?Укажите IMAGE}
     container_name: ${CONTAINER_NAME:?Укажите CONTAINER_NAME}
     restart: unless-stopped
+
+    command: ["--port", "8000", "--proxy-headers"]
+
     env_file:
       - .service.env
+
     volumes:
       - ./auth.yml:/config/auth.yml:ro
+
     ports:
-      - "${PORT:?Укажите PORT}:80"
+      - "${PORT:?Укажите PORT}:8000"
+
     logging:
       driver: json-file
       options:
