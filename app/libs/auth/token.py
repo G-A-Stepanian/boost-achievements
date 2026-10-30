@@ -3,8 +3,13 @@
 """
 from typing import Dict, Set, Optional
 
-from token_sub_info.get_info import get_all_info
-from token_sub_info.utils import get_token_from_request, validate_token
+from .jwt_helpers import (
+    get_all_info,
+    get_token_from_request,
+    validate_token,
+    get_service_values,
+    normalize_public_key,
+)
 
 from app.config import settings
 from app.schemas.base.token_schemas import TokenInfo
@@ -74,22 +79,15 @@ def token_get_orgs(token_data: dict):
 
 #   Получение публичного ключа в формате, в которым мы храним подобные ключи
 def __get_key(key) -> bytes:
-    _token = key if key is not None else settings.ACCESS_TOKEN_PUBLIC_KEY
-    return _token.replace("\\n", "\n").encode()
+    """Одинаково обрабатываем строковые и байтовые ключи."""
+    return normalize_public_key(key)
 
 
-#   Получение алгоритма для расшифровки токена
 def __get_jwt(algorithm) -> str:
     return algorithm if algorithm is not None else settings.JWT_ALGORITHM
 
 #   Службная функция для перевода прав/групп в формат множества
 def __get_service_data(all_data):
-    explicit_data = set()
-    if all_data and settings.SERVICE_NAME in all_data:
-        service_data = all_data[settings.SERVICE_NAME]
-        if isinstance(service_data, list):
-            explicit_data = set(service_data)
-        elif isinstance(service_data, dict):
-            explicit_data = set(service_data.keys())
+    """Используем общий строгий разбор прав и групп."""
+    return get_service_values(all_data)
 
-    return explicit_data
