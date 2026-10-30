@@ -37,7 +37,3 @@ source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
-
-##Депло
-
-К ДЕПЛОЮ И ИНТЕГРАЦИИ С FRONTEND ЕЩЕ НЕ ГОТОВ
