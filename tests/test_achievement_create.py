@@ -1,11 +1,23 @@
 """Проверки создания ачивки через HTTP без записи в Registry.
 
-Существующие проверки предметного запроса сохраняются.
-Изменяется только извлечение созданного объекта из HTTP-конверта.
-Запускать с AUTH_ENABLED=false.
+Для каждого теста создаётся отдельное FastAPI-приложение:
+- подключается настоящий роутер ачивок;
+- задаётся тестовая конфигурация с открытым доступом;
+- подключаются middleware контекста и обработчики исключений.
+
+Production-приложение и его lifespan не используются.
+Внешние HTTP-клиенты и доставка логов не запускаются.
+
+В успешном сценарии вызывается реальный метод сервиса create.
+Подменяется только операция создания в клиенте Registry,
+а контекст проекта и аккаунта задаётся локальными настройками.
+
+Оба HTTP-запроса передают обязательный заголовок Project-ID.
+Проверки настоящей авторизации остаются в отдельных тестах.
 """
 
 import asyncio
+import importlib
 import json
 import unittest
 from pathlib import Path
@@ -13,11 +25,22 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import FastAPI
 
 from app.config import settings
-from app.main import app
+from app.exception_handlers import register_exception_handlers
+from app.libs.auth.schema import AuthConfig, DebugMode
+from app.libs.nestorlog.context import clear_context
+from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement import Achievement, AchievementCreate
-from app.services.achievements.service import achievement_service
+
+
+# Получаем модуль явно, чтобы использовать тот же экземпляр сервиса,
+# к которому обращается настоящий обработчик HTTP-запроса.
+router_module = importlib.import_module(
+    "app.routers.achievements"
+)
+achievement_service = router_module.achievement_service
 
 
 CATALOG_PATH = (
@@ -30,9 +53,31 @@ ACCOUNT_ID = UUID("03d8b795-d343-4d92-aabd-ae5a59b5cd78")
 
 
 class AchievementCreateTests(unittest.TestCase):
-    """Проверяет внешний ответ и реальный сервисный путь до Registry."""
+    """Проверяет HTTP-ответ и реальный сервисный путь до Registry."""
+
+    def setUp(self):
+        """Подготовить изолированное приложение для каждого теста."""
+        clear_context()
+        self.addCleanup(clear_context)
+
+        self.app = FastAPI()
+
+        # Конфигурация относится только к тестовому приложению.
+        # Если на роутере уже установлен декоратор авторизации,
+        # он найдёт auth_config и разрешит открытый тестовый метод.
+        # Production-конфигурация доступа не изменяется.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+
+        self.app.add_middleware(SessionContextMiddleware)
+        self.app.include_router(router_module.router)
+        register_exception_handlers(self.app)
 
     def test_create_first_step_through_fastapi(self):
+        """Корректный запрос создаёт ачивку через реальный сервис."""
         entries = json.loads(
             CATALOG_PATH.read_text(encoding="utf-8"),
         )["achievements"]
@@ -58,7 +103,11 @@ class AchievementCreateTests(unittest.TestCase):
         )
 
         async def check_request():
-            # Подменяем только Registry, сохраняя бизнес-метод create.
+            # Эти настройки задают локальный контекст сервисного
+            # метода. Они не снимают уже установленный декоратор
+            # авторизации: для него выше задан отдельный auth_config.
+            #
+            # Все изменения настроек снимаются при выходе из with.
             with (
                 patch.object(settings, "ENVIRONMENT", "local"),
                 patch.object(settings, "AUTH_ENABLED", False),
@@ -80,11 +129,14 @@ class AchievementCreateTests(unittest.TestCase):
                 ) as create,
             ):
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
+                    transport=httpx.ASGITransport(app=self.app),
                     base_url="http://testserver",
                 ) as client:
+                    # HTTP-контракт требует заголовок независимо
+                    # от локального контекста сервисного метода.
                     response = await client.post(
                         "/achievements",
+                        headers={"Project-ID": str(PROJECT_ID)},
                         json=payload,
                     )
 
@@ -115,9 +167,9 @@ class AchievementCreateTests(unittest.TestCase):
                     settings.VERSION,
                 )
 
-                # Проверки запроса к Registry не ослабляются:
-                # проект и аккаунт берутся из контекста сервиса,
-                # а предметные поля сохраняют исходные значения.
+                # Сервисный метод не подменяется.
+                # Проверяем фактически переданную клиенту Registry
+                # модель, включая контекст и предметные поля.
                 create.assert_awaited_once()
                 sent = create.await_args.args[1]
 
@@ -135,6 +187,7 @@ class AchievementCreateTests(unittest.TestCase):
         asyncio.run(check_request())
 
     def test_invalid_payload_is_rejected_before_registry(self):
+        """Некорректное тело отклоняется до обращения к Registry."""
         async def check_request():
             with patch.object(
                 achievement_service.registry_client,
@@ -142,11 +195,14 @@ class AchievementCreateTests(unittest.TestCase):
                 new_callable=AsyncMock,
             ) as create:
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
+                    transport=httpx.ASGITransport(app=self.app),
                     base_url="http://testserver",
                 ) as client:
+                    # Заголовок корректен: отсутствие Project-ID
+                    # не должно маскировать проверку тела запроса.
                     response = await client.post(
                         "/achievements",
+                        headers={"Project-ID": str(PROJECT_ID)},
                         json={"object_item": "not-a-uuid"},
                     )
 

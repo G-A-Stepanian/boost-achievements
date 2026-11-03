@@ -12,7 +12,6 @@ from app.libs.uhttp import HTTPClient
 from app.openapi_docs import setup_openapi_docs
 from app.routers.achievements import router as achievements_router
 from app.routers.achievement_awards import router as awards_router
-from app.routers.achievement_images import router as images_router
 from app.routers.info import router as info_router
 
 
@@ -54,7 +53,6 @@ app.add_middleware(SessionContextMiddleware)
 app.include_router(info_router)
 app.include_router(achievements_router)
 app.include_router(awards_router)
-app.include_router(images_router)
 setup_openapi_docs(app)
 
 register_exception_handlers(app)

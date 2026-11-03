@@ -3,16 +3,20 @@
 Роутер отвечает за маршрутизацию, проверку прав, журналирование
 и преобразование базовых исключений в доменные ошибки Boost.
 
-Стандартный конверт формируется только на HTTP-границе.
+Все операции требуют обязательный заголовок Project-ID.
+Его чтение и UUID-валидацию выполняет общий dependency.
 
+Стандартный конверт формируется только на HTTP-границе.
 Проверки организации, получателя и идентичности администратора
 остаются в существующем прикладном сервисе.
 """
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
 
+from app.dependencies.project_id import get_project_id
 from app.exceptions.service_exceptions import (
     ACHIEVEMENT_AWARD_CODE_MAP,
     ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
@@ -36,6 +40,9 @@ from app.services.achievements.award_service import (
 )
 
 
+ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
+
+
 router = APIRouter(
     prefix="/achievement-awards",
     tags=["Achievement awards"],
@@ -51,22 +58,21 @@ router = APIRouter(
 @validate_permissions("view_achievement_awards")
 async def get_achievement_awards(
     request: Request,
+    project_id: ProjectIdHeader,
     achievement_id: UUID | None = None,
     employee_id: UUID | None = None,
 ) -> AchievementAwardsResponse:
     """Получить историю выдач в стандартном конверте.
 
+    project_id поступает из обязательного заголовка Project-ID.
+    Параметр доступен декоратору журналирования по имени.
+
     achievement_id ограничивает историю одной ачивкой.
     employee_id — идентификатор профиля получателя в Sigma.
-
     Если переданы оба фильтра, применяются оба ограничения.
 
-    В data располагаются непосредственно факты выдачи.
     info.count обозначает количество элементов текущего ответа.
-
-    Общее количество всей истории и параметры страниц здесь
-    не вычисляются. Способ получения исходной выборки
-    из Registry остаётся без изменений.
+    Способ получения исходной выборки из Registry не меняется.
     """
 
     try:
@@ -105,15 +111,17 @@ async def get_achievement_awards(
 @validate_permissions("issue_achievement_award")
 async def issue_achievement_award(
     request: Request,
+    project_id: ProjectIdHeader,
     payload: AchievementAwardCreate,
 ) -> AchievementAwardResponse:
     """Выдать ачивку и вернуть созданный факт выдачи.
 
+    Заголовок Project-ID проверяется общим dependency.
     Входная схема не расширяется проектом или администратором:
     эти значения по-прежнему определяет прикладной сервис.
 
     HTTP 201 сохраняется. Один созданный объект помещается
-    в список data только после успешного выполнения операции.
+    в список data после успешного выполнения операции.
     """
 
     try:
@@ -148,13 +156,13 @@ async def issue_achievement_award(
 @validate_permissions("delete_achievement_award")
 async def delete_achievement_award(
     request: Request,
+    project_id: ProjectIdHeader,
     award_id: UUID,
 ) -> SuccessfulResponse:
     """Физически удалить факт выдачи ачивки из Registry.
 
-    Этот маршрут не изменяет историю логически и не вводит
-    отдельный статус отмены. Если запись найдена и относится
-    к текущему проекту Boost, она удаляется физически.
+    Заголовок Project-ID обязателен.
+    Проверки принадлежности записи проекту остаются в сервисе.
 
     В ответе возвращается стандартный успешный конверт
     без предметных данных.
