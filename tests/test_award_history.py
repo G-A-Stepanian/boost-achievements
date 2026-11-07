@@ -1,10 +1,12 @@
-"""История выдач: HTTP-конверт, доступ и проверка данных Registry.
+"""Проверки истории выдач и формата данных Registry.
 
-Успешный HTTP-ответ содержит факты выдачи в data.
-Количество возвращённых записей находится в info.count.
+HTTP-проверки используют настоящий роутер и сервис истории,
+но заменяют чтение Registry тестовой реализацией.
 
-Проверки фильтров, сортировки и отказов доступа сохраняются.
-Тесты клиента Registry не зависят от внешнего конверта Boost.
+Обязательный Project-ID передаётся во всех запросах:
+его отсутствие не должно мешать проверке бизнес-логики.
+
+Проверки клиента Registry выполняются отдельно от HTTP-конверта.
 """
 
 import asyncio
@@ -27,7 +29,16 @@ from app.services.registry.award_client import AwardRegistryClient
 
 
 class AwardHistoryTests(unittest.TestCase):
+    """Проверить конверт истории, доступ и сортировку выдач.
+
+    Эти тесты проверяют сервисный контекст с подменой token_info.
+    Полная проверка настоящих JWT выполняется отдельными
+    изолированными HTTP-сценариями авторизации.
+    """
+
     def setUp(self):
+        """Подготовить независимые идентификаторы для каждого теста."""
+
         self.project_id = uuid4()
         self.user_id = uuid4()
         self.achievement_id = uuid4()
@@ -38,7 +49,20 @@ class AwardHistoryTests(unittest.TestCase):
         )
 
     def request(self, *, enabled=True, granted=True, rows=None):
-        """Вызывает настоящий сервис с подменой чтения Registry."""
+        """Вызвать историю с настоящим сервисом и подменой Registry.
+
+        Аргументы:
+            enabled:
+                Значение AUTH_ENABLED для проверки требований сервиса.
+            granted:
+                Наличие правила доступа к истории в конфигурации.
+            rows:
+                Записи, которые должен вернуть тестовый Registry.
+
+        Возвращает:
+            HTTP-ответ и AsyncMock чтения Registry для проверки
+            количества вызовов и переданных фильтров.
+        """
 
         config = AuthConfig(
             debug_mode=DebugMode.PROD,
@@ -50,6 +74,8 @@ class AwardHistoryTests(unittest.TestCase):
         )
 
         async def run():
+            """Выполнить запрос и восстановить настройки после него."""
+
             with (
                 patch(
                     "app.services.achievements.award_service."
@@ -66,15 +92,25 @@ class AwardHistoryTests(unittest.TestCase):
                     new_callable=AsyncMock,
                     return_value=[] if rows is None else rows,
                 ) as registry,
+                patch.object(
+                    app.state,
+                    "auth_config",
+                    config,
+                    create=True,
+                ),
             ):
-                app.state.auth_config = config
-
+                # ASGITransport не запускает lifespan автоматически.
+                # Конфигурация прав устанавливается только на время
+                # запроса и не загрязняет состояние следующих тестов.
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app),
                     base_url="http://testserver",
                 ) as client:
                     response = await client.get(
                         "/achievement-awards",
+                        headers={
+                            "Project-ID": str(self.project_id),
+                        },
                         params={
                             "achievement_id": str(self.achievement_id),
                         },
@@ -85,12 +121,11 @@ class AwardHistoryTests(unittest.TestCase):
         return asyncio.run(run())
 
     def test_empty_history(self):
+        """Вернуть пустой массив и сохранить фильтры Registry."""
+
         response, registry = self.request()
 
         self.assertEqual(response.status_code, 200, response.text)
-
-        # Меняется только форма успешного HTTP-ответа.
-        # Фильтры Registry должны остаться прежними.
         self.assertEqual(
             response.json(),
             {
@@ -117,18 +152,24 @@ class AwardHistoryTests(unittest.TestCase):
         )
 
     def test_history_denied_without_auth(self):
+        """Запретить историю без включённого режима авторизации."""
+
         response, registry = self.request(enabled=False)
 
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 403, response.text)
         registry.assert_not_awaited()
 
     def test_history_denied_without_granted_rule(self):
+        """Запретить историю без необходимого правила доступа."""
+
         response, registry = self.request(granted=False)
 
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 403, response.text)
         registry.assert_not_awaited()
 
     def test_newest_issuance_first(self):
+        """Вернуть новые выдачи раньше старых с правильным конвертом."""
+
         award_id = uuid4()
 
         base = {
@@ -163,8 +204,8 @@ class AwardHistoryTests(unittest.TestCase):
             **base,
         )
 
-        # Registry намеренно возвращает старую запись первой.
-        # Сортировку должен выполнить существующий сервис.
+        # Передаём записи в обратном порядке, чтобы проверить
+        # сортировку сервиса, а не порядок тестовых данных.
         response, registry = self.request(rows=[old, new])
 
         self.assertEqual(response.status_code, 200, response.text)
@@ -194,16 +235,26 @@ class AwardHistoryTests(unittest.TestCase):
 
 
 class AwardRegistryListTests(unittest.TestCase):
+    """Проверить разбор ответа Registry независимо от HTTP-роутера."""
+
     def setUp(self):
+        """Подготовить проект и клиент без сетевых обращений."""
+
         self.project_id = uuid4()
         self.client = AwardRegistryClient(
             "https://registry.test/api",
         )
 
     def run_list(self, payload):
-        """Проверяет клиент Registry независимо от HTTP-конверта."""
+        """Передать клиенту заранее подготовленный ответ Registry.
+
+        Подмена выполняется на границе interact_with_registry:
+        настоящий внешний сервис не вызывается.
+        """
 
         async def run():
+            """Вызвать настоящий разбор результата клиента."""
+
             with patch(
                 "app.services.registry.award_client."
                 "interact_with_registry",
@@ -218,9 +269,13 @@ class AwardRegistryListTests(unittest.TestCase):
         return asyncio.run(run())
 
     def test_empty_array_from_real_registry_format(self):
+        """Принять пустой массив как корректный ответ Registry."""
+
         self.assertEqual(self.run_list([]), [])
 
     def test_foreign_project_rejected(self):
+        """Не принимать запись, принадлежащую другому проекту."""
+
         row = {
             "id": str(uuid4()),
             "project_id": str(uuid4()),
@@ -238,6 +293,8 @@ class AwardRegistryListTests(unittest.TestCase):
             self.run_list([row])
 
     def test_invalid_response_rejected(self):
+        """Отклонить объект вместо ожидаемого массива записей."""
+
         with self.assertRaises(IncorrectFormatInRegistryException):
             self.run_list({"results": "invalid"})
 

@@ -16,7 +16,7 @@ class AuthHttpIsolatedTests(unittest.TestCase):
         environment = os.environ.copy()
         environment["AUTH_ENABLED"] = "true"
 
-        # Дочерний процесс запускает восемь сценариев с настоящими
+        # Дочерний процесс запускает девять сценариев с настоящими
         # JWT-проверками и подменёнными Registry-клиентами.
         result = subprocess.run(
             [
@@ -42,7 +42,7 @@ class AuthHttpIsolatedTests(unittest.TestCase):
         # Проверяем не только код возврата, но и обнаружение сценариев.
         self.assertEqual(result.returncode, 0, output)
         # Принимаем оба варианта сводки, сохраняя проверку числа тестов.
-        self.assertRegex(output, r"(?m)^R(?:an|un)\s+8\s+tests\b")
+        self.assertRegex(output, r"(?m)^R(?:an|un)\s+9\s+tests\b")
 
         # Показываем результат дочерних тестов в терминале.
         sys.stdout.write("\n" + output)
