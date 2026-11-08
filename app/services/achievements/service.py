@@ -1,15 +1,12 @@
 """Бизнес-логика каталога ачивок.
 
-Сервис отвечает за чтение, создание, частичное обновление
-и логическое удаление ачивок через Registry.
+Сервис работает через Registry и не содержит собственного
+хранилища данных.
 
-Контекст проекта и аккаунта определяется существующим механизмом
-авторизации. Проверки принадлежности записей проекту сохраняются.
+Бизнес-статусы находятся в data.status.
+Логическое удаление выполняется через meta.status=inactive.
 
-Изображение представлено готовой ссылкой внутри data.image_url.
-Клиент предварительно загружает файл в файловое хранилище.
-Этот модуль не принимает файлы, не загружает их и не выполняет
-отдельную операцию прикрепления изображения.
+Смена бизнес-статуса не изменяет ранее созданные факты выдачи.
 """
 
 from uuid import UUID
@@ -37,63 +34,30 @@ from app.services.registry.achievement_client import (
 
 
 class AchievementService:
-    """Сервис операций над каталогом ачивок.
-
-    Работает через переданный клиент Registry либо через общий
-    экземпляр клиента приложения.
-
-    Разделяет обязанности:
-    - HTTP-обработчики занимаются маршрутизацией и конвертом ответа;
-    - этот класс выполняет существующие бизнес-проверки;
-    - клиент Registry выполняет обращения к реестру.
-
-    Файловое хранилище не является зависимостью этого класса.
-    Ссылка на изображение передаётся как часть обычных данных ачивки.
-    """
+    """Выполнять операции каталога с проверкой контекста проекта."""
 
     def __init__(
         self,
         registry_client: AchievementRegistryClient | None = None,
     ):
-        """Инициализировать сервис клиентом Registry.
+        """Принять внешний клиент либо использовать общий экземпляр.
 
-        Аргументы:
-            registry_client:
-                Клиент реестра. При отсутствии используется общий
-                экземпляр achievement_registry_client.
-
-        Передача клиента позволяет изолировать обращения к Registry
-        при тестировании без изменения бизнес-логики сервиса.
+        Передача клиента позволяет изолировать Registry в тестах
+        без подмены самой бизнес-логики.
         """
+
         self.registry_client = (
             registry_client or achievement_registry_client
         )
 
-    # staticmethod означает, что метод не использует состояние
-    # экземпляра. Существующие правила получения контекста
-    # авторизации и ограничения локального режима не изменяются.
     @staticmethod
     def _token_context(request: Request) -> TokenInfo:
-        """Получить контекст проекта и аккаунта для операции.
+        """Получить проверенный контекст проекта и аккаунта.
 
-        При включённой авторизации используется существующая
-        функция token_info.
-
-        При отключённой авторизации допускается только local-режим
-        с явно настроенным LOCAL_TEST_PROJECT_ID.
-
-        Аргументы:
-            request:
-                HTTP-запрос с данными контекста авторизации.
-
-        Возвращает:
-            Контекст проекта и аккаунта.
-
-        Исключения:
-            RuntimeError:
-                Авторизация отключена вне local-режима либо
-                не настроен обязательный локальный проект.
+        Отключённая авторизация разрешена только локально
+        и только с явно настроенным тестовым проектом.
         """
+
         if settings.AUTH_ENABLED:
             return token_info(request)
 
@@ -113,18 +77,14 @@ class AchievementService:
             account_id=settings.LOCAL_TEST_ACCOUNT_ID,
         )
 
-    # staticmethod позволяет проверять переданную ачивку
-    # без обращения к состоянию экземпляра сервиса.
     @staticmethod
     def _is_hidden(achievement: Achievement) -> bool:
-        """Проверить технический признак логического удаления.
+        """Определить логическое удаление по техническим метаданным.
 
-        Скрытой считается запись с meta.status == "inactive".
-        Поддерживаются метаданные в виде словаря и модели.
-
-        Бизнес-поле data.status не участвует в этой проверке:
-        его значение не подменяет технический статус записи.
+        Бизнес-статусы draft и archived не означают удаление.
+        Поддерживаются метаданные в виде модели и словаря.
         """
+
         meta = achievement.meta
 
         if isinstance(meta, dict):
@@ -132,20 +92,10 @@ class AchievementService:
 
         return getattr(meta, "status", None) == "inactive"
 
-    # classmethod получает класс через cls и использует его
-    # проверку _is_hidden. Состояние экземпляра не требуется.
     @classmethod
     def _require_visible(cls, achievement: Achievement) -> None:
-        """Отклонить обычную операцию над скрытой ачивкой.
+        """Запретить обычную операцию над удалённой записью."""
 
-        Аргументы:
-            achievement:
-                Запись, полученная из Registry.
-
-        Исключения:
-            NotFoundException:
-                Ачивка имеет технический статус inactive.
-        """
         if cls._is_hidden(achievement):
             raise NotFoundException(
                 code="ACHIEVEMENT_NOT_FOUND",
@@ -162,28 +112,13 @@ class AchievementService:
         ordering: str | None = None,
         object_code: str | None = None,
     ) -> AchievementList:
-        """Получить каталог через существующий клиент Registry.
+        """Получить каталог в контексте текущего проекта.
 
-        Аргументы:
-            request:
-                HTTP-запрос с контекстом авторизации.
-            limit:
-                Ограничение количества записей.
-            offset:
-                Смещение для пагинации.
-            search:
-                Поисковое выражение.
-            ordering:
-                Порядок сортировки.
-            object_code:
-                Код объекта для фильтрации.
-
-        Возвращает:
-            Результат клиента Registry со списком и пагинацией.
-
-        Проект и аккаунт берутся из контекста, а не из произвольных
-        полей пользовательского тела запроса.
+        Фильтрацию технически удалённых записей выполняет
+        существующий Registry-клиент. Новый фильтр бизнес-статуса
+        в рамках этого этапа не добавляется.
         """
+
         context = self._token_context(request)
 
         return await self.registry_client.list(
@@ -202,24 +137,13 @@ class AchievementService:
         request: Request,
         achievement_id: UUID,
     ) -> Achievement:
-        """Получить доступную ачивку текущего проекта.
+        """Получить неудалённую ачивку текущего проекта.
 
-        Аргументы:
-            request:
-                HTTP-запрос с контекстом авторизации.
-            achievement_id:
-                UUID запрашиваемой ачивки.
-
-        Возвращает:
-            Запись, принадлежащую текущему проекту и не скрытую
-            техническим статусом inactive.
-
-        Исключения:
-            NotFoundException:
-                Запись относится к другому проекту либо скрыта.
+        Черновик и архивная ачивка остаются доступными
+        для обычного чтения при наличии соответствующего доступа.
         """
-        context = self._token_context(request)
 
+        context = self._token_context(request)
         achievement = await self.registry_client.get(
             request,
             achievement_id,
@@ -239,31 +163,25 @@ class AchievementService:
         request: Request,
         payload: AchievementCreateRequest,
     ) -> Achievement:
-        """Создать ачивку, передав её поля в Registry.
+        """Создать шаблон с явно указанным бизнес-статусом.
 
-        Аргументы:
-            request:
-                HTTP-запрос с контекстом авторизации.
-            payload:
-                Данные создания, включая готовую ссылку
-                в data.image_url, если клиент её передал.
+        Повторная проверка полезна для внутренних вызовов:
+        Pydantic model_copy(update=...) не валидирует обновления.
 
-        Возвращает:
-            Созданную запись из Registry.
-
-        Проект и аккаунт заполняются из существующего контекста.
-        Поля запроса сериализуются с exclude_none=True,
-        как и до удаления файловой интеграции.
-
-        Ссылка сохраняется в составе data. Метод не загружает файл,
-        не скачивает изображение по URL и не обращается к Storage.
+        На HTTP-границе запрос уже проверяется до входа в сервис,
+        в том числе до загрузки изображения в multipart-сценарии.
         """
+
         context = self._token_context(request)
+
+        checked_payload = AchievementCreateRequest.model_validate(
+            payload.model_dump(),
+        )
 
         registry_payload = AchievementCreate(
             project_id=context.project_id,
             account_id=context.account_id,
-            **payload.model_dump(exclude_none=True),
+            **checked_payload.model_dump(exclude_none=True),
         )
 
         return await self.registry_client.create(
@@ -277,29 +195,21 @@ class AchievementService:
         achievement_id: UUID,
         payload: AchievementPatch,
     ) -> Achievement:
-        """Частично обновить доступную ачивку текущего проекта.
+        """Изменить ачивку без потери непереданных атрибутов.
 
-        Аргументы:
-            request:
-                HTTP-запрос с контекстом авторизации.
-            achievement_id:
-                UUID изменяемой ачивки.
-            payload:
-                Изменяемые поля. Для замены изображения клиент
-                передаёт новую ссылку в data.image_url.
+        Любой переход между active, draft и archived разрешён.
+        Отсутствие data.status сохраняет текущее значение.
 
-        Возвращает:
-            Обновлённую запись из Registry.
-
-        Перед обновлением проверяются проект и доступность записи.
-        Словари data и meta объединяются на верхнем уровне:
-        переданные ключи заменяют одноимённые существующие,
-        остальные ключи сохраняются.
-
-        Обновление одной ссылки не стирает другие поля data.
-        Правила обработки None остаются прежними.
+        Проверяем входное изменение, а не старую запись целиком:
+        редактирование описания старой ачивки не должно требовать
+        исправления отсутствующего или устаревшего статуса.
         """
+
         context = self._token_context(request)
+
+        checked_payload = AchievementPatch.model_validate(
+            payload.model_dump(),
+        )
 
         current = await self.registry_client.get(
             request,
@@ -313,35 +223,33 @@ class AchievementService:
             )
 
         self._require_visible(current)
+        updates = checked_payload.model_dump(exclude_none=True)
 
-        updates = payload.model_dump(exclude_none=True)
-
-        # Сохраняем существующие поля data, заменяя только ключи,
-        # переданные клиентом. Это относится и к data.image_url.
-        if payload.data is not None:
+        if checked_payload.data is not None:
             updates["data"] = {
                 **(current.data or {}),
-                **payload.data,
+                **checked_payload.data,
             }
 
-        # Метаданные могут быть представлены моделью или словарём.
-        # Поддерживаем оба варианта и сохраняем прежнее объединение.
-        if payload.meta is not None:
-            current_meta = current.meta
-
-            if hasattr(current_meta, "model_dump"):
-                original_meta = current_meta.model_dump(
-                    exclude_none=True
+        if checked_payload.meta is not None:
+            if hasattr(current.meta, "model_dump"):
+                original_meta = current.meta.model_dump(
+                    exclude_none=True,
                 )
             else:
-                original_meta = current_meta or {}
+                original_meta = current.meta or {}
 
             updates["meta"] = {
                 **original_meta,
-                **payload.meta,
+                **checked_payload.meta,
             }
 
-        patch_payload = AchievementPatch.model_validate(updates)
+        # Входные поля уже проверены выше. Объединённые данные
+        # не валидируем как новый пользовательский запрос:
+        # они могут содержать сохранённый статус старой записи.
+        patch_payload = checked_payload.model_copy(
+            update=updates,
+        )
 
         return await self.registry_client.patch(
             request,
@@ -354,37 +262,19 @@ class AchievementService:
         request: Request,
         achievement_id: UUID,
     ) -> None:
-        """Логически удалить ачивку без уничтожения её данных.
+        """Логически удалить шаблон, не меняя его бизнес-данные.
 
-        Аргументы:
-            request:
-                HTTP-запрос с контекстом авторизации.
-            achievement_id:
-                UUID удаляемой ачивки.
-
-        Метод устанавливает meta.status = "inactive".
-        Остальные метаданные и содержимое data сохраняются.
-        Обращений к файловому хранилищу метод не выполняет.
-
-        Повторное удаление уже скрытой записи не отправляет
-        дополнительное обновление в Registry.
-
-        Исключения:
-            NotFoundException:
-                Запись относится к другому проекту.
-            IncorrectFormatInRegistryException:
-                Registry вернул другой объект либо не подтвердил
-                деактивацию нужной записи в нужном проекте.
+        Устанавливается только meta.status=inactive.
+        Существующие выдачи и файлы не удаляются.
+        Повторное удаление не вызывает дополнительный PATCH.
         """
-        context = self._token_context(request)
 
+        context = self._token_context(request)
         current = await self.registry_client.get(
             request,
             achievement_id,
         )
 
-        # Проверяем проект до обработки повторного удаления,
-        # чтобы скрытая запись другого проекта не считалась доступной.
         if current.project_id != context.project_id:
             raise NotFoundException(
                 code="ACHIEVEMENT_NOT_FOUND",
@@ -394,16 +284,12 @@ class AchievementService:
         if current.id != achievement_id:
             raise IncorrectFormatInRegistryException()
 
-        # Сохраняем существующее идемпотентное поведение:
-        # повторное удаление не вызывает ещё один PATCH.
         if self._is_hidden(current):
             return
 
-        # Сохраняем flags, internal_id и другие существующие
-        # метаданные, изменяя только технический статус.
         if hasattr(current.meta, "model_dump"):
             original_meta = current.meta.model_dump(
-                exclude_none=True
+                exclude_none=True,
             )
         else:
             original_meta = dict(current.meta or {})
@@ -412,12 +298,15 @@ class AchievementService:
             request,
             achievement_id,
             AchievementPatch(
-                meta={**original_meta, "status": "inactive"},
+                meta={
+                    **original_meta,
+                    "status": "inactive",
+                },
             ),
         )
 
-        # Успех подтверждается только ответом о нужной записи
-        # текущего проекта с техническим статусом inactive.
+        # Registry должен подтвердить деактивацию нужной записи
+        # именно в текущем проекте.
         if (
             updated.id != achievement_id
             or updated.project_id != context.project_id
@@ -426,6 +315,5 @@ class AchievementService:
             raise IncorrectFormatInRegistryException()
 
 
-# Общий экземпляр используется существующими HTTP-обработчиками.
-# Конструктор по-прежнему допускает отдельный клиент для тестов.
+# Общий экземпляр сохраняет существующий интерфейс роутеров.
 achievement_service = AchievementService()

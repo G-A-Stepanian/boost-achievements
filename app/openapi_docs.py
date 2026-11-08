@@ -1,14 +1,10 @@
-"""Документация единого API ачивок.
+"""Документация единого HTTP API ачивок.
 
-Создание и изменение поддерживают:
-- application/json: данные без загрузки файла;
-- multipart/form-data: JSON-строку payload и изображение file.
+Сохраняются JSON и multipart на основных POST/PATCH-маршрутах.
 
-Документация сохраняет сценарий передачи готовой ссылки
-в data.image_url через обычный JSON-запрос.
-
-Модуль дополняет OpenAPI, но не выполняет проверку токенов,
-загрузку файлов или обращения к Registry.
+При создании обязателен data.status.
+При PATCH статус необязателен и проверяется только при передаче.
+Удаление шаблона задаётся через meta.status=inactive.
 """
 
 import json
@@ -23,8 +19,8 @@ from app.schemas.achievement import (
 )
 
 
-# Дополняем только реально зарегистрированные операции.
-# Словарь не создаёт маршруты и не меняет их обработчики.
+# Дополняем только зарегистрированные операции.
+# Описания не создают новые маршруты и не меняют проверки доступа.
 METHODS = {
     ("get", "/health"): (
         "Проверить состояние сервиса",
@@ -32,61 +28,83 @@ METHODS = {
     ),
     ("get", "/achievements"): (
         "Получить каталог ачивок",
-        "Каталог ачивок с фильтрацией и пагинацией.",
+        "Каталог ачивок с фильтрацией и пагинацией. "
+        "Бизнес-статусы active, draft и archived "
+        "не равнозначны техническому удалению записи.",
     ),
     ("get", "/achievements/{achievement_id}"): (
         "Получить ачивку",
-        "Получить карточку ачивки по UUID.",
+        "Получить карточку неудалённой ачивки по UUID. "
+        "Старые записи без data.status остаются читаемыми.",
     ),
     ("post", "/achievements"): (
         "Создать ачивку",
-        "Поддерживает два формата тела. "
-        "`application/json`: данные ачивки без загрузки файла; "
-        "готовую ссылку можно передать в `data.image_url`. "
-        "`multipart/form-data`: обязательные поля `payload` "
-        "(JSON-объект в текстовом виде) и `file` (изображение). "
+        "Поддерживает application/json и multipart/form-data. "
+        "В данных создания обязателен data.status: "
+        "active — активная, draft — черновик, "
+        "archived — архивная. "
+        "Автоматической подстановки статуса нет. "
+        "В JSON готовую ссылку можно передать в data.image_url. "
+        "В multipart обязательны payload — JSON-строка "
+        "с данными ачивки, включая data.status, "
+        "и file — изображение. "
         "Разрешены неанимированные JPEG/PNG до 5 МиБ "
         "и до 20 миллионов пикселей. "
-        "После загрузки сервис сохраняет ссылку в `data.image_url`.",
+        "После загрузки ссылка сохраняется в data.image_url.",
     ),
     ("patch", "/achievements/{achievement_id}"): (
         "Обновить ачивку",
-        "Поддерживает два формата тела. "
-        "`application/json`: изменяемые поля без загрузки файла; "
-        "готовую ссылку можно передать в `data.image_url`. "
-        "`multipart/form-data`: обязательные поля `payload` "
-        "(JSON-объект в текстовом виде) и `file` "
-        "(новое изображение). "
-        "Для замены только изображения передайте `payload`: `{}`. "
+        "Поддерживает application/json и multipart/form-data. "
+        "data.status необязателен: если поле отсутствует, "
+        "текущий статус сохраняется. "
+        "Допустимы active, draft и archived; "
+        "переходы между ними разрешены. "
+        "Смена статуса не отменяет существующие выдачи. "
+        "В JSON готовую ссылку можно передать в data.image_url. "
+        "В multipart обязательны payload и file. "
+        "Для замены только изображения передайте payload: {}. "
         "Разрешены неанимированные JPEG/PNG до 5 МиБ "
-        "и до 20 миллионов пикселей. "
-        "После загрузки сервис сохраняет новую ссылку "
-        "в `data.image_url`.",
+        "и до 20 миллионов пикселей.",
+    ),
+    ("delete", "/achievements/{achievement_id}"): (
+        "Логически удалить ачивку",
+        "Устанавливает meta.status=inactive. "
+        "data.status и остальные бизнес-атрибуты сохраняются. "
+        "Факты выдачи не удаляются. "
+        "Восстановление удалённой записи этим API не предусмотрено.",
     ),
     ("get", "/achievement-awards"): (
         "Получить историю выдач",
-        "Возвращает факты выдачи с необязательной фильтрацией "
-        "по achievement_id.",
+        "Возвращает факты выдачи с необязательными фильтрами "
+        "achievement_id и employee_id. "
+        "Архивирование шаблона не удаляет историю.",
     ),
     ("post", "/achievement-awards"): (
         "Выдать ачивку сотруднику",
-        "Регистрирует факт выдачи ачивки сотруднику.",
+        "Регистрирует факт выдачи сотруднику. "
+        "Выдача разрешена только для активного шаблона "
+        "при допустимом техническом состоянии записи. "
+        "Черновой, архивный, отсутствующий или неизвестный "
+        "бизнес-статус не считается активным.",
     ),
 }
 
 
-# Пояснения добавляются только к существующим полям.
-# Типы и обязательность полей остаются определёнными моделями.
+# Пояснения относятся только к существующим полям моделей.
 FIELDS = {
     "Achievement": {
         "id": "Уникальный идентификатор ачивки",
         "object_code": "Стабильный код ачивки",
         "data": (
-            "Бизнес-атрибуты. data.image_url содержит ссылку "
-            "на изображение: переданную в JSON либо сохранённую "
-            "сервисом после multipart-загрузки."
+            "Бизнес-атрибуты. status: active, draft или archived. "
+            "В старых записях статус может отсутствовать. "
+            "image_url содержит готовую ссылку на изображение."
         ),
-        "meta": "Служебные атрибуты записи реестра",
+        "meta": (
+            "Технические атрибуты Registry. "
+            "meta.status=inactive означает логическое удаление, "
+            "а не архивирование шаблона."
+        ),
         "created_date": "Дата и время создания записи",
         "modified_date": "Дата и время последнего изменения записи",
     },
@@ -101,10 +119,7 @@ FIELDS = {
 }
 
 
-# URL является демонстрационным и не проверяется по сети.
-# В реальном JSON-запросе клиент подставляет готовую ссылку.
-# Для multipart этот URL исключается из примера payload,
-# поскольку итоговую ссылку определяет загрузка файла.
+# Адреса в примерах демонстрационные и не проверяются по сети.
 EXAMPLES = {
     "AchievementCreateRequest": {
         "name": "Первое задание",
@@ -135,8 +150,8 @@ EXAMPLES = {
 }
 
 
-# Bearer добавляется к операциям основных бизнес-путей.
-# Отдельные маршруты /with-image не используются.
+# Маршрут отмены выдачи пока сохраняется:
+# его удаление согласовано как отдельная будущая задача.
 PROTECTED_PATHS = {
     "/achievements",
     "/achievements/{achievement_id}",
@@ -144,7 +159,6 @@ PROTECTED_PATHS = {
     "/achievement-awards/{award_id}",
 }
 
-# Отделяем HTTP-операции от служебных свойств Path Item.
 HTTP_METHODS = {
     "get",
     "post",
@@ -163,13 +177,13 @@ def add_write_body(
     path: str,
     model: type[AchievementCreateRequest] | type[AchievementPatch],
 ) -> None:
-    """Описать JSON и multipart одной операции записи.
+    """Описать JSON и multipart для существующей операции записи.
 
-    Модель регистрируется явно, потому что тело запроса
-    разбирается зависимостью, а не параметром Body.
+    Тело разбирается dependency роутера, поэтому модель
+    регистрируется в OpenAPI явно.
 
-    В multipart payload остаётся строкой с JSON.
-    Это соответствует фактическому HTTP-контракту.
+    Ограничения data.status берутся из модели Pydantic,
+    а не дублируются отдельным независимым списком.
     """
 
     operation = schema.get("paths", {}).get(path, {}).get(method)
@@ -183,11 +197,11 @@ def add_write_body(
     )
 
     model_schema = model.model_json_schema(
-        ref_template="#/components/schemas/{model}"
+        ref_template="#/components/schemas/{model}",
     )
 
-    # Переносим определения вложенных моделей в общий раздел,
-    # чтобы ссылки на них оставались корректными.
+    # Вложенные определения переносятся в общий раздел,
+    # чтобы ссылки оставались корректными.
     definitions = model_schema.pop("$defs", {})
     schemas.update(definitions)
 
@@ -195,8 +209,8 @@ def add_write_body(
     model_schema["example"] = deepcopy(json_example)
     schemas[model.__name__] = model_schema
 
-    # Для загрузки файла готовая ссылка в payload не нужна.
-    # Работаем с копией, не изменяя JSON-пример и константы.
+    # В multipart готовый URL не нужен: его вернёт Storage.
+    # При создании обязательный status из примера сохраняется.
     multipart_example = deepcopy(json_example)
     data = multipart_example.get("data")
 
@@ -205,6 +219,19 @@ def add_write_body(
 
         if not data:
             multipart_example.pop("data")
+
+    if model is AchievementCreateRequest:
+        payload_description = (
+            "JSON-объект текстом без внешней обёртки payload. "
+            "Обязательно передайте data.status: "
+            "active, draft или archived."
+        )
+    else:
+        payload_description = (
+            "JSON-объект текстом без внешней обёртки payload. "
+            "data.status необязателен. "
+            "Для замены только изображения передайте {}."
+        )
 
     operation["requestBody"] = {
         "required": True,
@@ -226,12 +253,7 @@ def add_write_body(
                     "properties": {
                         "payload": {
                             "type": "string",
-                            "description": (
-                                "JSON-объект текстом, без внешних "
-                                "кавычек и без обёртки payload. "
-                                "При замене только изображения "
-                                "передайте {}."
-                            ),
+                            "description": payload_description,
                             "example": json.dumps(
                                 multipart_example,
                                 ensure_ascii=False,
@@ -254,10 +276,10 @@ def add_write_body(
 
 
 def setup_openapi_docs(app: FastAPI) -> None:
-    """Подключить генератор после регистрации роутеров."""
+    """Подключить генератор после регистрации маршрутов."""
 
     def custom_openapi():
-        """Сформировать схему и сохранить её в кэше FastAPI."""
+        """Сформировать документацию и сохранить её в кэше."""
 
         if app.openapi_schema:
             return app.openapi_schema
@@ -269,10 +291,11 @@ def setup_openapi_docs(app: FastAPI) -> None:
         )
 
         components = schema.setdefault("components", {})
-        security_schemes = components.setdefault("securitySchemes", {})
+        security_schemes = components.setdefault(
+            "securitySchemes",
+            {},
+        )
 
-        # Swagger добавляет префикс Bearer самостоятельно.
-        # Эта схема не заменяет runtime-проверку JWT.
         security_schemes["BearerAuth"] = {
             "type": "http",
             "scheme": "bearer",
@@ -297,11 +320,13 @@ def setup_openapi_docs(app: FastAPI) -> None:
                 if requirement not in requirements:
                     requirements.append(requirement)
 
-        # Описания меняем только у существующих операций.
-        for (method, path), (summary, description) in METHODS.items():
-            operation = schema.get("paths", {}).get(path, {}).get(method)
+        for (method, path), descriptions in METHODS.items():
+            operation = schema.get("paths", {}).get(path, {}).get(
+                method,
+            )
 
             if operation is not None:
+                summary, description = descriptions
                 operation["summary"] = summary
                 operation["description"] = description
 
@@ -334,11 +359,11 @@ def setup_openapi_docs(app: FastAPI) -> None:
 
         if award_schema is not None:
             award_schema["example"] = deepcopy(
-                EXAMPLES["AchievementAwardCreate"]
+                EXAMPLES["AchievementAwardCreate"],
             )
 
         app.openapi_schema = schema
         return schema
 
-    # Меняем только генерацию документации, не обработчики API.
+    # Меняется документация, а не реализация HTTP-маршрутов.
     app.openapi = custom_openapi

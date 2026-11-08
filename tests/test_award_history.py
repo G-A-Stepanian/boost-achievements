@@ -1,118 +1,248 @@
 """Проверки истории выдач и формата данных Registry.
 
-HTTP-проверки используют настоящий роутер и сервис истории,
-но заменяют чтение Registry тестовой реализацией.
+HTTP-проверки используют:
+- отдельное тестовое FastAPI-приложение;
+- настоящий роутер истории выдач;
+- настоящий прикладной сервис;
+- настоящий JWT с временной тестовой RSA-подписью.
 
-Обязательный Project-ID передаётся во всех запросах:
-его отсутствие не должно мешать проверке бизнес-логики.
+Подменяется только внешнее чтение Registry.
+Проверки JWT, прав и сервисного контекста не подменяются.
 
-Проверки клиента Registry выполняются отдельно от HTTP-конверта.
+Production-приложение app.main.app не импортируется:
+его состояние и lifespan не участвуют в этих тестах.
+
+Для проверки полного пути через установленный при импорте
+декоратор запускайте этот файл с AUTH_ENABLED=true.
 """
 
 import asyncio
+import importlib
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
 
 from app.config import settings
+from app.exception_handlers import register_exception_handlers
 from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
     IncorrectFormatInRegistryException,
 )
-from app.libs.auth.schema import AccessLevel, AuthConfig, DebugMode
-from app.main import app
+from app.libs.auth.schema import (
+    AccessLevel,
+    AuthConfig,
+    DebugMode,
+)
+from app.libs.nestorlog.context import clear_context
+from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement_award import RegistryAwardResult
-from app.schemas.base.token_schemas import TokenInfo
 from app.services.registry.award_client import AwardRegistryClient
 
 
-class AwardHistoryTests(unittest.TestCase):
-    """Проверить конверт истории, доступ и сортировку выдач.
+# Импортируем модуль роутера без импорта production-приложения.
+# Это позволяет подключить настоящий HTTP-обработчик
+# к независимому тестовому FastAPI-приложению.
+router_module = importlib.import_module(
+    "app.routers.achievement_awards",
+)
 
-    Эти тесты проверяют сервисный контекст с подменой token_info.
-    Полная проверка настоящих JWT выполняется отдельными
-    изолированными HTTP-сценариями авторизации.
+# Используем тот же модуль сервиса, к которому обращается роутер.
+# Подмена внешнего клиента будет действовать только внутри запроса.
+award_service_module = importlib.import_module(
+    "app.services.achievements.award_service",
+)
+
+HISTORY_PERMISSION = "view_achievement_awards"
+
+
+class AwardHistoryTests(unittest.TestCase):
+    """Проверить HTTP-конверт, доступ, фильтры и сортировку истории.
+
+    Временные настройки действуют только внутри каждого запроса.
+    Конфигурация .env и production-файлы не изменяются.
     """
 
+    @classmethod
+    def setUpClass(cls):
+        """Создать временную RSA-пару для настоящих тестовых JWT.
+
+        Ключи создаются только в памяти и не записываются на диск.
+        Они не связаны с ключами Центра пользователей или стенда.
+
+        Один комплект используется в пределах этого набора,
+        чтобы не генерировать RSA-ключ перед каждым тестом.
+        """
+
+        super().setUpClass()
+
+        cls.private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=2048,
+        )
+
+        cls.public_key = cls.private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+
     def setUp(self):
-        """Подготовить независимые идентификаторы для каждого теста."""
+        """Подготовить независимые данные и отдельное приложение."""
+
+        clear_context()
+        self.addCleanup(clear_context)
 
         self.project_id = uuid4()
         self.user_id = uuid4()
         self.achievement_id = uuid4()
 
-        self.context = TokenInfo(
-            project_id=self.project_id,
-            user_id=self.user_id,
+        self.app = FastAPI()
+
+        # Роутер журналирования ожидает контекст HTTP-сессии.
+        # Middleware подключается только к тестовому приложению.
+        self.app.add_middleware(SessionContextMiddleware)
+
+        # Подключаем настоящий роутер, а не копию его обработчика.
+        # При AUTH_ENABLED=true во время импорта сохраняется
+        # настоящий декоратор проверки прав маршрута.
+        self.app.include_router(router_module.router)
+
+        # Используем те же обработчики ошибок, что и backend,
+        # чтобы проверять реальные HTTP-коды и конверты.
+        register_exception_handlers(self.app)
+
+        # Начальное состояние закрыто для всех бизнес-операций.
+        # Конкретная политика временно задаётся методом request.
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.PROD,
+            permissions={},
+            groups={},
         )
 
-    def request(self, *, enabled=True, granted=True, rows=None):
-        """Вызвать историю с настоящим сервисом и подменой Registry.
+    def make_token(self) -> str:
+        """Сформировать настоящий JWT с правом просмотра истории.
+
+        Project-ID в HTTP-запросе будет совпадать с project_id
+        внутри подписанного токена.
+
+        Имя сервиса берётся из текущих настроек, поскольку
+        библиотека авторизации выбирает права именно по нему.
+        """
+
+        return jwt.encode(
+            {
+                "sub": {
+                    "project_id": str(self.project_id),
+                    "user_id": str(self.user_id),
+                    "permissions": {
+                        settings.SERVICE_NAME: [
+                            HISTORY_PERMISSION,
+                        ],
+                    },
+                },
+                "exp": int(time.time()) + 300,
+            },
+            self.private_key,
+            algorithm="RS256",
+        )
+
+    def request(
+        self,
+        *,
+        enabled=True,
+        granted=True,
+        rows=None,
+    ):
+        """Вызвать историю с реальной авторизацией и сервисом.
 
         Аргументы:
             enabled:
-                Значение AUTH_ENABLED для проверки требований сервиса.
+                Значение AUTH_ENABLED для проверки сервисного
+                требования включённой авторизации.
+
             granted:
-                Наличие правила доступа к истории в конфигурации.
+                Наличие правила просмотра истории в политике.
+                При False режим PROD должен запретить операцию.
+
             rows:
-                Записи, которые должен вернуть тестовый Registry.
+                Записи, которые вернёт подменённый Registry.
+                При None возвращается пустой список.
 
         Возвращает:
-            HTTP-ответ и AsyncMock чтения Registry для проверки
-            количества вызовов и переданных фильтров.
+            HTTP-ответ и AsyncMock внешнего чтения Registry.
+
+        Важно:
+            Изменение AUTH_ENABLED во время запроса не снимает
+            уже установленный декоратор маршрута.
+
+            Даже в отрицательном сценарии enabled=False
+            передаётся корректный JWT. Это позволяет проверить
+            именно требование сервиса, а не отсутствие токена.
         """
 
         config = AuthConfig(
             debug_mode=DebugMode.PROD,
-            permissions={
-                "view_achievement_awards": AccessLevel.GRANTED,
-            }
-            if granted
-            else {},
+            permissions=(
+                {
+                    HISTORY_PERMISSION: AccessLevel.GRANTED,
+                }
+                if granted
+                else {}
+            ),
+            groups={},
         )
 
+        token = self.make_token()
+
         async def run():
-            """Выполнить запрос и восстановить настройки после него."""
+            """Выполнить запрос и восстановить временные настройки."""
 
             with (
-                patch(
-                    "app.services.achievements.award_service."
-                    "settings.AUTH_ENABLED",
-                    enabled,
+                patch.multiple(
+                    settings,
+                    AUTH_ENABLED=enabled,
+                    JWT_ALGORITHM="RS256",
+                    ACCESS_TOKEN_PUBLIC_KEY=self.public_key,
                 ),
-                patch(
-                    "app.services.achievements.award_service.token_info",
-                    return_value=self.context,
-                ),
-                patch(
-                    "app.services.achievements.award_service."
-                    "award_registry_client.list",
+                patch.object(
+                    award_service_module.award_registry_client,
+                    "list",
                     new_callable=AsyncMock,
                     return_value=[] if rows is None else rows,
                 ) as registry,
                 patch.object(
-                    app.state,
+                    self.app.state,
                     "auth_config",
                     config,
-                    create=True,
                 ),
             ):
-                # ASGITransport не запускает lifespan автоматически.
-                # Конфигурация прав устанавливается только на время
-                # запроса и не загрязняет состояние следующих тестов.
+                # ASGITransport вызывает приложение напрямую:
+                # отдельный сервер и production-lifespan не нужны.
+                #
+                # Реальные запросы к Registry отсутствуют,
+                # поскольку подменена внешняя операция list.
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
+                    transport=httpx.ASGITransport(
+                        app=self.app,
+                    ),
                     base_url="http://testserver",
                 ) as client:
                     response = await client.get(
                         "/achievement-awards",
                         headers={
                             "Project-ID": str(self.project_id),
+                            "Authorization": f"Bearer {token}",
                         },
                         params={
-                            "achievement_id": str(self.achievement_id),
+                            "achievement_id": str(
+                                self.achievement_id,
+                            ),
                         },
                     )
 
@@ -121,11 +251,15 @@ class AwardHistoryTests(unittest.TestCase):
         return asyncio.run(run())
 
     def test_empty_history(self):
-        """Вернуть пустой массив и сохранить фильтры Registry."""
+        """Вернуть пустой список и сохранить фильтры Registry."""
 
         response, registry = self.request()
 
-        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.status_code,
+            200,
+            response.text,
+        )
         self.assertEqual(
             response.json(),
             {
@@ -142,6 +276,7 @@ class AwardHistoryTests(unittest.TestCase):
         )
 
         registry.assert_awaited_once()
+
         self.assertEqual(
             registry.await_args.kwargs["project_id"],
             self.project_id,
@@ -151,24 +286,51 @@ class AwardHistoryTests(unittest.TestCase):
             self.achievement_id,
         )
 
+        # Подтверждаем, что сервис получил Request именно
+        # независимого приложения, созданного этим тестом.
+        self.assertIs(
+            registry.await_args.args[0].app,
+            self.app,
+        )
+
     def test_history_denied_without_auth(self):
-        """Запретить историю без включённого режима авторизации."""
+        """Запретить историю при отключённой сервисной авторизации.
 
-        response, registry = self.request(enabled=False)
+        JWT остаётся корректным: отказ не должен быть вызван
+        отсутствием токена или неправильной подписью.
+        """
 
-        self.assertEqual(response.status_code, 403, response.text)
+        response, registry = self.request(
+            enabled=False,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            403,
+            response.text,
+        )
         registry.assert_not_awaited()
 
     def test_history_denied_without_granted_rule(self):
-        """Запретить историю без необходимого правила доступа."""
+        """Запретить историю без правила доступа в PROD-политике.
 
-        response, registry = self.request(granted=False)
+        Право внутри JWT не должно автоматически заменять
+        отсутствие разрешённой операции в политике сервиса.
+        """
 
-        self.assertEqual(response.status_code, 403, response.text)
+        response, registry = self.request(
+            granted=False,
+        )
+
+        self.assertEqual(
+            response.status_code,
+            403,
+            response.text,
+        )
         registry.assert_not_awaited()
 
     def test_newest_issuance_first(self):
-        """Вернуть новые выдачи раньше старых с правильным конвертом."""
+        """Вернуть новые выдачи раньше старых в стандартном конверте."""
 
         award_id = uuid4()
 
@@ -204,11 +366,17 @@ class AwardHistoryTests(unittest.TestCase):
             **base,
         )
 
-        # Передаём записи в обратном порядке, чтобы проверить
-        # сортировку сервиса, а не порядок тестовых данных.
-        response, registry = self.request(rows=[old, new])
+        # Registry возвращает сначала старую запись.
+        # Требуемый порядок должен сформировать настоящий сервис.
+        response, registry = self.request(
+            rows=[old, new],
+        )
 
-        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.status_code,
+            200,
+            response.text,
+        )
 
         body = response.json()
 
@@ -216,13 +384,22 @@ class AwardHistoryTests(unittest.TestCase):
             set(body),
             {"detail", "data", "info"},
         )
-        self.assertEqual(body["detail"]["code"], "OK")
-        self.assertEqual(body["info"]["count"], 2)
+        self.assertEqual(
+            body["detail"]["code"],
+            "OK",
+        )
+        self.assertEqual(
+            body["info"]["count"],
+            2,
+        )
         self.assertEqual(
             body["info"]["api_version"],
             settings.VERSION,
         )
-        self.assertEqual(len(body["data"]), 2)
+        self.assertEqual(
+            len(body["data"]),
+            2,
+        )
         self.assertEqual(
             body["data"][0]["id"],
             str(award_id),
@@ -231,14 +408,26 @@ class AwardHistoryTests(unittest.TestCase):
             body["data"][1]["id"],
             str(old.id),
         )
+
         registry.assert_awaited_once()
+
+        # Помимо порядка проверяем сохранение контекста
+        # и фильтра исходного запроса к Registry.
+        self.assertEqual(
+            registry.await_args.kwargs["project_id"],
+            self.project_id,
+        )
+        self.assertEqual(
+            registry.await_args.kwargs["achievement_id"],
+            self.achievement_id,
+        )
 
 
 class AwardRegistryListTests(unittest.TestCase):
-    """Проверить разбор ответа Registry независимо от HTTP-роутера."""
+    """Проверить разбор Registry независимо от HTTP-авторизации."""
 
     def setUp(self):
-        """Подготовить проект и клиент без сетевых обращений."""
+        """Подготовить клиент с адресом-заглушкой без сетевых вызовов."""
 
         self.project_id = uuid4()
         self.client = AwardRegistryClient(
@@ -248,12 +437,12 @@ class AwardRegistryListTests(unittest.TestCase):
     def run_list(self, payload):
         """Передать клиенту заранее подготовленный ответ Registry.
 
-        Подмена выполняется на границе interact_with_registry:
-        настоящий внешний сервис не вызывается.
+        Настоящий разбор результата выполняется клиентом.
+        Подменяется только функция внешнего взаимодействия.
         """
 
         async def run():
-            """Вызвать настоящий разбор результата клиента."""
+            """Вызвать клиент без подключения к внешнему сервису."""
 
             with patch(
                 "app.services.registry.award_client."
@@ -269,9 +458,12 @@ class AwardRegistryListTests(unittest.TestCase):
         return asyncio.run(run())
 
     def test_empty_array_from_real_registry_format(self):
-        """Принять пустой массив как корректный ответ Registry."""
+        """Принять пустой массив как корректную историю Registry."""
 
-        self.assertEqual(self.run_list([]), [])
+        self.assertEqual(
+            self.run_list([]),
+            [],
+        )
 
     def test_foreign_project_rejected(self):
         """Не принимать запись, принадлежащую другому проекту."""
@@ -282,21 +474,29 @@ class AwardRegistryListTests(unittest.TestCase):
             "object_type": "boost_achievement_award",
             "object_item": str(uuid4()),
             "object_code": "award",
-            "created_date": datetime.now(timezone.utc).isoformat(),
+            "created_date": datetime.now(
+                timezone.utc,
+            ).isoformat(),
             "data": {
                 "employee_id": str(uuid4()),
                 "granted_by": str(uuid4()),
             },
         }
 
-        with self.assertRaises(IncorrectFormatInRegistryException):
+        with self.assertRaises(
+            IncorrectFormatInRegistryException,
+        ):
             self.run_list([row])
 
     def test_invalid_response_rejected(self):
-        """Отклонить объект вместо ожидаемого массива записей."""
+        """Отклонить строку вместо списка записей в results."""
 
-        with self.assertRaises(IncorrectFormatInRegistryException):
-            self.run_list({"results": "invalid"})
+        with self.assertRaises(
+            IncorrectFormatInRegistryException,
+        ):
+            self.run_list(
+                {"results": "invalid"},
+            )
 
 
 if __name__ == "__main__":

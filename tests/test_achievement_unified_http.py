@@ -1,13 +1,10 @@
-"""HTTP-тесты объединённого контракта ачивок.
+"""HTTP-тесты единого JSON/multipart-контракта ачивок.
 
-Тесты не обращаются к настоящим Registry и Storage:
-внешние операции заменяются асинхронными заглушками.
+В корректных POST-запросах обязательно передаётся data.status.
+PATCH по-прежнему допускает пустой payload для замены изображения.
 
+Внешние сервисы заменены заглушками.
 Запускать с AUTH_ENABLED=false.
-
-Эти тесты проверяют транспортный контракт и обработку ошибок.
-Полная проверка JWT и прав пользователей выполняется отдельно:
-отказ сервиса изображений здесь моделируется заглушкой.
 """
 
 import json
@@ -31,29 +28,21 @@ from app.routers import achievements
 from app.schemas.achievement import Achievement
 
 
-# Фиксированные идентификаторы используются только в тестах.
-# Настоящие пользовательские данные и токены не требуются.
 PROJECT_ID = UUID("00000000-0000-4000-8000-000000000001")
 ACHIEVEMENT_ID = UUID("00000000-0000-4000-8000-000000000002")
 
 
 class UnifiedAchievementHTTPTests(unittest.TestCase):
-    """Проверить единые маршруты без обращения к внешним сервисам."""
+    """Проверить маршруты и ошибки без внешних HTTP-запросов."""
 
     def setUp(self):
-        """Создать изолированное приложение и тестовые данные."""
+        """Создать отдельное приложение и настоящее маленькое PNG."""
 
-        # Реальная авторизация проверяется другими тестами.
-        # Для транспортных тестов используем отключённый auth,
-        # а нужные отказы явно моделируем в отдельных сценариях.
         if settings.AUTH_ENABLED:
             self.skipTest("Запустите тесты с AUTH_ENABLED=false")
 
         self.app = FastAPI()
         self.app.include_router(achievements.router)
-
-        # Подключаем настоящие обработчики ошибок проекта.
-        # Именно они определяют HTTP-коды и стандартный конверт.
         register_exception_handlers(self.app)
         setup_openapi_docs(self.app)
 
@@ -61,26 +50,51 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         self.addCleanup(self.client.close)
 
         self.headers = {"Project-ID": str(PROJECT_ID)}
-
-        # Общий результат для заглушек сервисов.
         self.result = Achievement(
             id=ACHIEVEMENT_ID,
             project_id=PROJECT_ID,
             name="Тестовая ачивка",
-            data={},
+            data={"status": "active"},
         )
 
-        # Создаём настоящее маленькое PNG в памяти.
-        # Это позволяет проверить реальную валидацию изображения
-        # без хранения дополнительных файлов в проекте.
+        self.create_payload = {
+            "name": "Тестовая ачивка",
+            "data": {"status": "active"},
+        }
+
         with BytesIO() as buffer:
             with Image.new("RGB", (2, 2), color="blue") as image:
                 image.save(buffer, format="PNG")
 
             self.png = buffer.getvalue()
 
+    def post_image(self, *, content=None, filename="image.png"):
+        """Отправить multipart с корректными бизнес-данными.
+
+        Проверки изображения и Storage должны достигать своей
+        целевой ветки, а не завершаться из-за отсутствия статуса.
+        """
+
+        return self.client.post(
+            "/achievements",
+            headers=self.headers,
+            data={
+                "payload": json.dumps(
+                    self.create_payload,
+                    ensure_ascii=False,
+                ),
+            },
+            files={
+                "file": (
+                    filename,
+                    self.png if content is None else content,
+                    "image/png",
+                ),
+            },
+        )
+
     def test_create_json(self):
-        """JSON вызывает обычный сервис и не создаёт сервис Storage."""
+        """JSON использует обычный сервис без фабрики Storage."""
 
         operation = AsyncMock(return_value=self.result)
 
@@ -98,7 +112,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
             response = self.client.post(
                 "/achievements",
                 headers=self.headers,
-                json={"name": "Тестовая ачивка"},
+                json=self.create_payload,
             )
 
         self.assertEqual(response.status_code, 201)
@@ -106,7 +120,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         image_factory.assert_not_called()
 
     def test_patch_json(self):
-        """JSON-изменение использует обычный сервисный сценарий."""
+        """Редактирование имени не требует передачи статуса."""
 
         operation = AsyncMock(return_value=self.result)
 
@@ -125,7 +139,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         operation.assert_awaited_once()
 
     def test_create_multipart(self):
-        """Основной URL принимает JSON-строку и изображение."""
+        """Основной POST принимает файл и статус в payload."""
 
         service = AsyncMock()
         service.create.return_value = self.result
@@ -135,31 +149,17 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
             "get_image_service",
             return_value=service,
         ):
-            response = self.client.post(
-                "/achievements",
-                headers=self.headers,
-                data={
-                    "payload": json.dumps(
-                        {"name": "Награда"},
-                        ensure_ascii=False,
-                    ),
-                },
-                files={
-                    "file": ("image.png", self.png, "image/png"),
-                },
-            )
+            response = self.post_image()
 
         self.assertEqual(response.status_code, 201)
         service.create.assert_awaited_once()
-
-        # Проверяем MIME-тип, определённый валидатором изображения.
         self.assertEqual(
             service.create.await_args.kwargs["content_type"],
             "image/png",
         )
 
     def test_patch_only_image(self):
-        """Пустой объект payload допускает замену только изображения."""
+        """Пустой PATCH-payload остаётся допустимым."""
 
         service = AsyncMock()
         service.patch.return_value = self.result
@@ -182,7 +182,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         service.patch.assert_awaited_once()
 
     def test_invalid_json(self):
-        """Некорректный JSON возвращает установленный проектом HTTP 400."""
+        """Незавершённый JSON возвращает BAD_REQUEST."""
 
         with patch.object(
             achievements.achievement_service,
@@ -195,28 +195,19 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
                     **self.headers,
                     "Content-Type": "application/json",
                 },
-                # Незавершённый JSON должен быть отклонён
-                # до выполнения бизнес-операции.
                 content="{",
             )
 
-        # Глобальный обработчик RequestValidationError в проекте
-        # возвращает 400, а не стандартный для FastAPI ответ 422.
         self.assertEqual(response.status_code, 400)
-
-        # Проверяем не только статус, но и прикладной код ошибки
-        # внутри стандартного конверта ответа.
         self.assertEqual(
             response.json()["detail"]["code"],
             "BAD_REQUEST",
         )
-
-        # Некорректный запрос не должен запускать создание ачивки.
         operation.assert_not_called()
         operation.assert_not_awaited()
 
     def test_invalid_image(self):
-        """Поддельное изображение не передаётся сервису загрузки."""
+        """Корректный payload не маскирует ошибку изображения."""
 
         service = AsyncMock()
 
@@ -225,17 +216,9 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
             "get_image_service",
             return_value=service,
         ):
-            response = self.client.post(
-                "/achievements",
-                headers=self.headers,
-                data={"payload": "{}"},
-                files={
-                    "file": (
-                        "fake.png",
-                        b"not an image",
-                        "image/png",
-                    ),
-                },
+            response = self.post_image(
+                content=b"not an image",
+                filename="fake.png",
             )
 
         self.assertEqual(response.status_code, 400)
@@ -246,7 +229,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         service.create.assert_not_awaited()
 
     def test_image_too_large(self):
-        """Превышение лимита выявляется до декодирования и загрузки."""
+        """Сохраняется проверка лимита размера изображения."""
 
         service = AsyncMock()
 
@@ -255,31 +238,26 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
             "get_image_service",
             return_value=service,
         ):
-            response = self.client.post(
-                "/achievements",
-                headers=self.headers,
-                data={"payload": "{}"},
-                files={
-                    "file": (
-                        "large.png",
-                        b"x" * (5 * 1024 * 1024 + 1),
-                        "image/png",
-                    ),
-                },
+            response = self.post_image(
+                content=b"x" * (5 * 1024 * 1024 + 1),
+                filename="large.png",
             )
 
         self.assertEqual(response.status_code, 413)
         service.create.assert_not_awaited()
 
     def test_multipart_without_file(self):
-        """Multipart без обязательного файла отклоняется."""
+        """Отсутствующий файл отклоняется проверкой структуры формы."""
 
-        # files с текстовой частью позволяет сформировать multipart,
-        # даже когда собственно файл изображения отсутствует.
         response = self.client.post(
             "/achievements",
             headers=self.headers,
-            files={"payload": (None, "{}")},
+            files={
+                "payload": (
+                    None,
+                    json.dumps(self.create_payload),
+                ),
+            },
         )
 
         self.assertEqual(response.status_code, 400)
@@ -299,34 +277,21 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         self.assertEqual(response.status_code, 415)
 
     def test_image_authorization_failure(self):
-        """Отказ доступа к сервису изображений сохраняет HTTP 403."""
+        """После проверки payload сохраняется отказ фабрики Storage."""
 
-        # Подменяется только фабрика сервиса.
-        # Защитные проверки приложения не отключаются в исходном коде.
         with patch.object(
             achievements,
             "get_image_service",
             side_effect=ForbiddenException(),
         ):
-            response = self.client.post(
-                "/achievements",
-                headers=self.headers,
-                data={"payload": "{}"},
-                files={
-                    "file": ("image.png", self.png, "image/png"),
-                },
-            )
+            response = self.post_image()
 
         self.assertEqual(response.status_code, 403)
 
     def test_storage_failure_response(self):
-        """Ошибка зависимого компонента сохраняет стандартный конверт."""
+        """Ошибка зависимости сохраняет прикладной код и конверт."""
 
         service = AsyncMock()
-
-        # Проверяем HTTP-передачу уже сформированной ошибки сервиса.
-        # Специфичные ошибки клиента Storage проверяются отдельно
-        # в тестах соответствующего клиента и сервисного слоя.
         service.create.side_effect = ServiceException(
             status_code=424,
             code="ACHIEVEMENT_IMAGE_UPLOAD_FAILED",
@@ -338,14 +303,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
             "get_image_service",
             return_value=service,
         ):
-            response = self.client.post(
-                "/achievements",
-                headers=self.headers,
-                data={"payload": "{}"},
-                files={
-                    "file": ("image.png", self.png, "image/png"),
-                },
-            )
+            response = self.post_image()
 
         self.assertEqual(response.status_code, 424)
         self.assertEqual(
@@ -354,7 +312,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         )
 
     def test_openapi_contract(self):
-        """Основные операции описывают оба формата и BearerAuth."""
+        """Обе операции описывают JSON, multipart и BearerAuth."""
 
         schema = self.app.openapi()
 
@@ -364,29 +322,21 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
         ):
             operation = schema["paths"][path][method]
 
-            # Один маршрут должен описывать оба допустимых
-            # типа содержимого тела запроса.
             self.assertEqual(
                 set(operation["requestBody"]["content"]),
                 {"application/json", "multipart/form-data"},
             )
-
-            # Проверяем требование, которое связывает кнопку
-            # Authorize в Swagger с конкретной операцией.
             self.assertIn(
                 {"BearerAuth": []},
                 operation["security"],
             )
 
     def test_legacy_routes_not_registered(self):
-        """Основной роутер не публикует старые пути /with-image."""
+        """Старые маршруты with-image не возвращаются."""
 
         paths = self.app.openapi()["paths"]
 
-        self.assertNotIn(
-            "/achievements/with-image",
-            paths,
-        )
+        self.assertNotIn("/achievements/with-image", paths)
         self.assertNotIn(
             "/achievements/{achievement_id}/with-image",
             paths,
@@ -394,5 +344,4 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    # Поддерживаем непосредственный запуск файла через unittest.
     unittest.main()

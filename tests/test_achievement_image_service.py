@@ -1,7 +1,7 @@
-"""Изолированные проверки последовательности Storage → Registry.
+"""Проверки последовательности Storage → Registry.
 
-Storage заменён AsyncMock, а бизнес-логика AchievementService
-остаётся настоящей. Сетевых обращений в этих тестах нет.
+Сервис изображений не меняется. В корректные запросы создания
+добавляется обязательный бизнес-статус.
 """
 
 import unittest
@@ -28,10 +28,14 @@ from app.services.achievements.storage_client import (
 )
 
 
-class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
-    """Проверить передачу ссылки и порядок внешних операций."""
+class AchievementImageServiceTests(
+    unittest.IsolatedAsyncioTestCase,
+):
+    """Проверить сохранение ссылки и порядок внешних операций."""
 
     def setUp(self):
+        """Подготовить реальные сервисы и внешние заглушки."""
+
         self.project_id = uuid4()
         self.achievement_id = uuid4()
         self.file_id = uuid4()
@@ -46,6 +50,8 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+        # Старая запись намеренно не имеет data.status:
+        # замена её изображения должна остаться доступной.
         self.current = Achievement(
             id=self.achievement_id,
             project_id=self.project_id,
@@ -57,15 +63,12 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
             meta={"status": "active"},
         )
 
-        # Подменяем только внешнюю границу Registry.
         self.registry = Mock()
         self.registry.get = AsyncMock(return_value=self.current)
         self.registry.create = AsyncMock(return_value=self.current)
         self.registry.patch = AsyncMock(return_value=self.current)
 
-        self.achievements = AchievementService(
-            registry_client=self.registry,
-        )
+        self.achievements = AchievementService(self.registry)
         self.achievements._token_context = Mock(
             return_value=TokenInfo(project_id=self.project_id),
         )
@@ -83,24 +86,30 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
             storage_client=self.storage,
         )
 
-        # Сервис получает уже проверенные байты.
-        # Декодирование изображения не входит в эти тесты.
         self.content = b"validated-image-content"
         self.content_type = "image/png"
 
+    def make_create_payload(self):
+        """Сформировать корректный запрос для проверок зависимостей."""
+
+        return AchievementCreateRequest(
+            name="Ачивка",
+            data={"status": "active"},
+        )
+
     async def test_create_preserves_data_and_uses_storage_link(self):
-        """Сохранить ссылку Storage, не изменив исходный payload."""
+        """Заменить только ссылку, сохранив статус и описание."""
 
         payload = AchievementCreateRequest(
             name="Новая ачивка",
             data={
                 "description": "Описание",
                 "image_url": "https://client.test/ignored",
+                "status": "active",
             },
         )
         original = payload.model_dump()
 
-        # Общий mock фиксирует порядок операций разных клиентов.
         calls = Mock()
         calls.attach_mock(self.storage.upload, "upload")
         calls.attach_mock(self.registry.create, "create")
@@ -128,6 +137,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
             {
                 "description": "Описание",
                 "image_url": self.link,
+                "status": "active",
             },
         )
         self.assertEqual(payload.model_dump(), original)
@@ -137,7 +147,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_patch_preserves_existing_data(self):
-        """Заменить ссылку, сохранив остальные поля ачивки."""
+        """Заменить ссылку старой записи без потери других полей."""
 
         payload = AchievementPatch(data={"points": 10})
         original = payload.model_dump()
@@ -165,7 +175,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.model_dump(), original)
 
     async def test_foreign_project_denied_before_upload(self):
-        """Не загружать файл для ачивки другого проекта."""
+        """Не загружать файл для записи другого проекта."""
 
         self.registry.get.return_value = self.current.model_copy(
             update={"project_id": uuid4()},
@@ -184,7 +194,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.registry.patch.assert_not_awaited()
 
     async def test_hidden_achievement_denied_before_upload(self):
-        """Не загружать файл для логически удалённой ачивки."""
+        """Не загружать файл для логически удалённой записи."""
 
         self.registry.get.return_value = self.current.model_copy(
             update={"meta": {"status": "inactive"}},
@@ -203,7 +213,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.registry.patch.assert_not_awaited()
 
     async def test_storage_error_prevents_registry_write(self):
-        """Не создавать ачивку, если загрузка завершилась ошибкой."""
+        """Ошибка загрузки должна остановить создание записи."""
 
         error = StorageUploadError(
             "STORAGE_UPLOAD_UNKNOWN",
@@ -214,7 +224,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StorageUploadError) as caught:
             await self.service.create(
                 self.request,
-                AchievementCreateRequest(name="Ачивка"),
+                self.make_create_payload(),
                 content=self.content,
                 content_type=self.content_type,
             )
@@ -224,7 +234,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.registry.create.assert_not_awaited()
 
     async def test_registry_error_preserves_uploaded_file_id(self):
-        """Сохранить ID файла без повторной загрузки и утечки ссылки."""
+        """Сохранить ID уже загруженного файла без утечки ссылки."""
 
         self.registry.create.side_effect = RuntimeError(
             "Тестовая ошибка Registry",
@@ -233,7 +243,7 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AchievementImageSaveError) as caught:
             await self.service.create(
                 self.request,
-                AchievementCreateRequest(name="Ачивка"),
+                self.make_create_payload(),
                 content=self.content,
                 content_type=self.content_type,
             )
@@ -245,12 +255,12 @@ class AchievementImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.registry.create.assert_awaited_once()
 
     async def test_empty_image_rejected_before_external_calls(self):
-        """Не обращаться к внешним сервисам с пустым изображением."""
+        """Пустое изображение не должно запускать внешние операции."""
 
         with self.assertRaises(ValueError):
             await self.service.create(
                 self.request,
-                AchievementCreateRequest(name="Ачивка"),
+                self.make_create_payload(),
                 content=b"",
                 content_type=self.content_type,
             )
