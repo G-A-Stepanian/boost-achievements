@@ -1,10 +1,15 @@
-"""Утилиты преобразования базовых исключений в доменные.
+"""Преобразование базовых исключений в доменные.
 
-Правило архитектуры:
+Сохраняется порядок:
+1. По прикладному коду.
+2. По точному типу.
+3. В доменное исключение по умолчанию.
 
-1. Сервисный слой генерирует или пробрасывает базовое исключение.
-2. HTTP-роут преобразует его в доменное исключение.
-3. Клиент получает доменный прикладной код и понятное сообщение.
+Если доменный класс принимает status_code, сохраняется
+HTTP-категория исходного ServiceException.
+
+Непредвиденная программная ошибка получает безопасные
+INTERNAL_SERVER_ERROR и HTTP 500.
 """
 
 import inspect
@@ -14,7 +19,7 @@ from app.exceptions.main_exceptions import ServiceException
 
 
 def _extract_service_code(exception: Exception) -> str | None:
-    """Извлекает прикладной код из ServiceException."""
+    """Извлечь прикладной код объявленного сервисного исключения."""
 
     if isinstance(exception, ServiceException):
         return exception.code
@@ -23,34 +28,86 @@ def _extract_service_code(exception: Exception) -> str | None:
 
 
 def _extract_service_message(exception: Exception) -> str | None:
-    """Извлекает сообщение из ServiceException."""
+    """Извлечь сообщение объявленного сервисного исключения."""
 
     if isinstance(exception, ServiceException):
-        return exception.detail.get("message")
+        detail = exception.detail
+
+        if isinstance(detail, dict):
+            return detail.get("message")
 
     return None
+
+
+def _source_details(
+    exception: Exception,
+) -> tuple[int, str | None, str | None]:
+    """Получить категорию и данные исходного исключения.
+
+    Произвольные исключения не считаются ошибками Registry.
+    Их исходный текст не включается в публичное сообщение.
+
+    Причина сохраняется отдельно через цепочку __cause__.
+    """
+
+    if isinstance(exception, ServiceException):
+        return (
+            exception.status_code,
+            _extract_service_code(exception),
+            _extract_service_message(exception),
+        )
+
+    return (
+        500,
+        "INTERNAL_SERVER_ERROR",
+        "Внутренняя ошибка компонентов сервера",
+    )
 
 
 def _create_exception(
     exception_class: type[ServiceException],
     code: str | None,
     message: str | None,
+    status_code: int = 500,
+    *,
+    preserve_details: bool = True,
 ) -> ServiceException:
-    """Создаёт доменное исключение с сохранением кода, если возможно.
+    """Создать доменное исключение с поддерживаемыми аргументами.
 
-    Доменные классы могут иметь фиксированный код и принимать
-    только message. Поэтому сначала пытаемся передать и код,
-    и сообщение. Если сигнатура класса это не поддерживает,
-    создаём исключение без аргументов.
+    Известные доменные классы сами задают код и сообщение.
+    Для них preserve_details=False.
+
+    status_code передаётся только классам, которые его принимают.
+    Это позволяет сохранить 503/504 для общего REGISTRY_ERROR,
+    не меняя конструкторы фиксированных ошибок вроде NotFound.
     """
 
     try:
         signature = inspect.signature(exception_class)
-        signature.bind(code=code, message=message)
     except (TypeError, ValueError):
         return exception_class()
 
-    return exception_class(code=code, message=message)
+    parameters = signature.parameters
+    kwargs = {}
+
+    if "status_code" in parameters:
+        kwargs["status_code"] = status_code
+
+    if preserve_details:
+        if "code" in parameters:
+            kwargs["code"] = code
+
+        if "message" in parameters:
+            kwargs["message"] = message
+
+    try:
+        signature.bind(**kwargs)
+    except TypeError:
+        return exception_class()
+
+    # Ошибку внутри конструктора не подавляем:
+    # она указывает на проблему реализации преобразования.
+    return exception_class(**kwargs)
 
 
 def raise_from_code(
@@ -60,33 +117,37 @@ def raise_from_code(
     exception_map: Mapping[type[Exception], type[ServiceException]]
     | None = None,
 ) -> None:
-    """Преобразует исключение в доменное по коду, а затем по типу.
+    """Преобразовать исключение по коду, затем по точному типу."""
 
-    Порядок преобразования:
-
-    1. Если у базового исключения есть код из code_map,
-       используется соответствующий доменный класс.
-    2. Если кода нет или он неизвестен, проверяется exception_map
-       по точному типу исходного исключения.
-    3. Если тип тоже не найден, используется доменное исключение
-       по умолчанию с сохранением исходного кода.
-    """
-
-    code = _extract_service_code(exception)
-    message = _extract_service_message(exception)
+    status_code, code, message = _source_details(exception)
 
     if code and code in code_map:
-        raise code_map[code]() from exception
+        domain_exception = _create_exception(
+            exception_class=code_map[code],
+            code=code,
+            message=message,
+            status_code=status_code,
+            preserve_details=False,
+        )
+        raise domain_exception from exception
 
     if exception_map and type(exception) in exception_map:
-        raise exception_map[type(exception)]() from exception
+        domain_exception = _create_exception(
+            exception_class=exception_map[type(exception)],
+            code=code,
+            message=message,
+            status_code=status_code,
+            preserve_details=False,
+        )
+        raise domain_exception from exception
 
     domain_exception = _create_exception(
         exception_class=default,
         code=code,
         message=message,
+        status_code=status_code,
+        preserve_details=True,
     )
-
     raise domain_exception from exception
 
 
@@ -95,12 +156,26 @@ def raise_from_exception(
     exception_map: Mapping[type[Exception], type[ServiceException]],
     default: type[ServiceException],
 ) -> None:
-    """Преобразует исключение в доменное по типу.
+    """Преобразовать исключение по точному типу либо через default."""
 
-    Сначала ищется точное совпадение типа. Если его нет,
-    используется доменное исключение по умолчанию.
-    """
+    status_code, code, message = _source_details(exception)
+    exception_class = exception_map.get(type(exception))
 
-    exception_class = exception_map.get(type(exception), default)
+    if exception_class is not None:
+        domain_exception = _create_exception(
+            exception_class=exception_class,
+            code=code,
+            message=message,
+            status_code=status_code,
+            preserve_details=False,
+        )
+    else:
+        domain_exception = _create_exception(
+            exception_class=default,
+            code=code,
+            message=message,
+            status_code=status_code,
+            preserve_details=True,
+        )
 
-    raise exception_class from exception
+    raise domain_exception from exception
