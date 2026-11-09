@@ -1,4 +1,4 @@
-"""Проверки допустимых конфигураций операций с выдачами ачивок."""
+"""Проверки допустимых конфигураций действующих операций выдач."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,10 +9,11 @@ from app.services.achievements.award_service import AchievementAwardService
 
 
 class AwardAccessModesTests(unittest.TestCase):
+    """Проверить доступ к созданию выдачи и просмотру истории."""
+
     PERMISSIONS = (
         "issue_achievement_award",
         "view_achievement_awards",
-        "delete_achievement_award",
     )
 
     ENVIRONMENTS = (
@@ -36,6 +37,8 @@ class AwardAccessModesTests(unittest.TestCase):
         mode=DebugMode.DEV,
         enabled=True,
     ):
+        """Вызвать настоящую проверку с независимой конфигурацией."""
+
         config = AuthConfig(
             debug_mode=mode,
             permissions=(
@@ -53,11 +56,13 @@ class AwardAccessModesTests(unittest.TestCase):
 
         with (
             patch(
-                "app.services.achievements.award_service.settings.AUTH_ENABLED",
+                "app.services.achievements.award_service."
+                "settings.AUTH_ENABLED",
                 enabled,
             ),
             patch(
-                "app.services.achievements.award_service.settings.ENVIRONMENT",
+                "app.services.achievements.award_service."
+                "settings.ENVIRONMENT",
                 environment,
             ),
         ):
@@ -66,7 +71,9 @@ class AwardAccessModesTests(unittest.TestCase):
                 permission,
             )
 
-    def test_authorized_allowed_in_all_environments_and_modes(self):
+    def assert_level_allowed(self, level):
+        """Проверить разрешённый уровень во всех окружениях и режимах."""
+
         for permission in self.PERMISSIONS:
             for environment in self.ENVIRONMENTS:
                 for mode in self.MODES:
@@ -74,35 +81,30 @@ class AwardAccessModesTests(unittest.TestCase):
                         permission=permission,
                         environment=environment,
                         mode=mode,
+                        level=level,
                     ):
                         self.assertTrue(
                             self.check_access(
                                 permission,
-                                AccessLevel.AUTHORIZED,
+                                level,
                                 environment=environment,
                                 mode=mode,
                             ),
                         )
+
+    def test_authorized_allowed_in_all_environments_and_modes(self):
+        """Сохранить существующую поддержку AUTHORIZED."""
+
+        self.assert_level_allowed(AccessLevel.AUTHORIZED)
 
     def test_granted_allowed_in_all_environments_and_modes(self):
-        for permission in self.PERMISSIONS:
-            for environment in self.ENVIRONMENTS:
-                for mode in self.MODES:
-                    with self.subTest(
-                        permission=permission,
-                        environment=environment,
-                        mode=mode,
-                    ):
-                        self.assertTrue(
-                            self.check_access(
-                                permission,
-                                AccessLevel.GRANTED,
-                                environment=environment,
-                                mode=mode,
-                            ),
-                        )
+        """Сохранить существующую поддержку GRANTED."""
+
+        self.assert_level_allowed(AccessLevel.GRANTED)
 
     def test_disabled_auth_denies_operations(self):
+        """Отключённая авторизация запрещает прикладные операции."""
+
         for permission in self.PERMISSIONS:
             for level in (
                 AccessLevel.AUTHORIZED,
@@ -125,12 +127,11 @@ class AwardAccessModesTests(unittest.TestCase):
                         )
 
     def test_open_access_denies_operations(self):
+        """OPEN не разрешает операции сервиса выдач."""
+
         for permission in self.PERMISSIONS:
             for mode in self.MODES:
-                with self.subTest(
-                    permission=permission,
-                    mode=mode,
-                ):
+                with self.subTest(permission=permission, mode=mode):
                     self.assertFalse(
                         self.check_access(
                             permission,
@@ -140,12 +141,11 @@ class AwardAccessModesTests(unittest.TestCase):
                     )
 
     def test_missing_rule_denies_operations(self):
+        """Отсутствующее правило запрещает операцию."""
+
         for permission in self.PERMISSIONS:
             for mode in self.MODES:
-                with self.subTest(
-                    permission=permission,
-                    mode=mode,
-                ):
+                with self.subTest(permission=permission, mode=mode):
                     self.assertFalse(
                         self.check_access(
                             permission,
@@ -155,6 +155,8 @@ class AwardAccessModesTests(unittest.TestCase):
                     )
 
     def test_missing_auth_config_denies_operations(self):
+        """Отсутствие объекта конфигурации не открывает доступ."""
+
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(),
@@ -162,7 +164,8 @@ class AwardAccessModesTests(unittest.TestCase):
         )
 
         with patch(
-            "app.services.achievements.award_service.settings.AUTH_ENABLED",
+            "app.services.achievements.award_service."
+            "settings.AUTH_ENABLED",
             True,
         ):
             for permission in self.PERMISSIONS:
@@ -175,6 +178,8 @@ class AwardAccessModesTests(unittest.TestCase):
                     )
 
     def test_none_auth_config_denies_operations(self):
+        """Конфигурация None также запрещает операцию."""
+
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(auth_config=None),
@@ -182,7 +187,8 @@ class AwardAccessModesTests(unittest.TestCase):
         )
 
         with patch(
-            "app.services.achievements.award_service.settings.AUTH_ENABLED",
+            "app.services.achievements.award_service."
+            "settings.AUTH_ENABLED",
             True,
         ):
             for permission in self.PERMISSIONS:

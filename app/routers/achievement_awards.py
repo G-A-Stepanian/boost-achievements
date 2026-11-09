@@ -1,18 +1,21 @@
-"""HTTP API истории, выдачи и удаления ачивок.
+"""HTTP API выдачи ачивок и чтения истории.
 
-Роутер отвечает за маршрутизацию, проверку прав, журналирование
-и преобразование базовых исключений в доменные ошибки Boost.
+Поддерживаются только:
+- GET /achievement-awards;
+- POST /achievement-awards.
 
-Стандартный конверт формируется только на HTTP-границе.
+Отмена выдачи не предоставляется.
 
-Проверки организации, получателя и идентичности администратора
-остаются в существующем прикладном сервисе.
+Роутер сохраняет проверки прав, журналирование,
+обязательный Project-ID и стандартный конверт ответа.
 """
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
 
+from app.dependencies.project_id import get_project_id
 from app.exceptions.service_exceptions import (
     ACHIEVEMENT_AWARD_CODE_MAP,
     ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
@@ -29,12 +32,15 @@ from app.schemas.achievement_response_schemas import (
 from app.schemas.base.response_schemas import (
     ResponseDetail,
     ResponseInfo,
-    SuccessfulResponse,
 )
 from app.services.achievements.award_service import (
     achievement_award_service,
 )
 
+
+# Заголовок проверяется общим dependency.
+# Его имя сохраняется для существующего журналирования.
+ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
 
 router = APIRouter(
     prefix="/achievement-awards",
@@ -51,22 +57,17 @@ router = APIRouter(
 @validate_permissions("view_achievement_awards")
 async def get_achievement_awards(
     request: Request,
+    project_id: ProjectIdHeader,
     achievement_id: UUID | None = None,
     employee_id: UUID | None = None,
 ) -> AchievementAwardsResponse:
-    """Получить историю выдач в стандартном конверте.
+    """Получить историю с существующими фильтрами.
 
-    achievement_id ограничивает историю одной ачивкой.
-    employee_id — идентификатор профиля получателя в Sigma.
+    employee_id содержит ID профиля получателя в Sigma.
+    При передаче обоих фильтров применяются оба ограничения.
 
-    Если переданы оба фильтра, применяются оба ограничения.
-
-    В data располагаются непосредственно факты выдачи.
-    info.count обозначает количество элементов текущего ответа.
-
-    Общее количество всей истории и параметры страниц здесь
-    не вычисляются. Способ получения исходной выборки
-    из Registry остаётся без изменений.
+    info.count — количество элементов текущего ответа.
+    Получение исходной выборки и пагинация этим этапом не меняются.
     """
 
     try:
@@ -105,15 +106,13 @@ async def get_achievement_awards(
 @validate_permissions("issue_achievement_award")
 async def issue_achievement_award(
     request: Request,
+    project_id: ProjectIdHeader,
     payload: AchievementAwardCreate,
 ) -> AchievementAwardResponse:
-    """Выдать ачивку и вернуть созданный факт выдачи.
+    """Создать факт выдачи и вернуть его внутри массива data.
 
-    Входная схема не расширяется проектом или администратором:
-    эти значения по-прежнему определяет прикладной сервис.
-
-    HTTP 201 сохраняется. Один созданный объект помещается
-    в список data только после успешного выполнения операции.
+    Проект, пользователь и организация определяются сервисом
+    из проверенного контекста, а не из произвольных полей запроса.
     """
 
     try:
@@ -135,49 +134,5 @@ async def issue_achievement_award(
             message="Ачивка успешно выдана",
         ),
         data=[result],
-        info=ResponseInfo(),
-    )
-
-
-@router.delete(
-    "/{award_id}",
-    response_model=SuccessfulResponse,
-    response_model_exclude_none=True,
-)
-@nlog(level="INFO")
-@validate_permissions("delete_achievement_award")
-async def delete_achievement_award(
-    request: Request,
-    award_id: UUID,
-) -> SuccessfulResponse:
-    """Физически удалить факт выдачи ачивки из Registry.
-
-    Этот маршрут не изменяет историю логически и не вводит
-    отдельный статус отмены. Если запись найдена и относится
-    к текущему проекту Boost, она удаляется физически.
-
-    В ответе возвращается стандартный успешный конверт
-    без предметных данных.
-    """
-
-    try:
-        await achievement_award_service.delete(
-            request,
-            award_id=award_id,
-        )
-    except Exception as exc:
-        raise_from_code(
-            exc,
-            ACHIEVEMENT_AWARD_CODE_MAP,
-            ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
-            ACHIEVEMENT_AWARD_EXCEPTION_MAP,
-        )
-
-    return SuccessfulResponse(
-        detail=ResponseDetail(
-            code="OK",
-            message="Выдача ачивки удалена",
-        ),
-        data=[],
         info=ResponseInfo(),
     )

@@ -1,11 +1,11 @@
-"""Проверки создания ачивки через HTTP без записи в Registry.
+"""HTTP-проверки создания без реальной записи в Registry.
 
-Существующие проверки предметного запроса сохраняются.
-Изменяется только извлечение созданного объекта из HTTP-конверта.
-Запускать с AUTH_ENABLED=false.
+Используется настоящий роутер и настоящий AchievementService.
+Подменяется только внешняя операция Registry.create.
 """
 
 import asyncio
+import importlib
 import json
 import unittest
 from pathlib import Path
@@ -13,12 +13,18 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import FastAPI
 
 from app.config import settings
-from app.main import app
+from app.exception_handlers import register_exception_handlers
+from app.libs.auth.schema import AuthConfig, DebugMode
+from app.libs.nestorlog.context import clear_context
+from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement import Achievement, AchievementCreate
-from app.services.achievements.service import achievement_service
 
+
+router_module = importlib.import_module("app.routers.achievements")
+achievement_service = router_module.achievement_service
 
 CATALOG_PATH = (
     Path(__file__).resolve().parents[1]
@@ -30,14 +36,33 @@ ACCOUNT_ID = UUID("03d8b795-d343-4d92-aabd-ae5a59b5cd78")
 
 
 class AchievementCreateTests(unittest.TestCase):
-    """Проверяет внешний ответ и реальный сервисный путь до Registry."""
+    """Проверить HTTP-конверт и передачу данных в Registry."""
+
+    def setUp(self):
+        """Создать приложение без production-lifespan."""
+
+        clear_context()
+        self.addCleanup(clear_context)
+
+        self.app = FastAPI()
+        self.app.state.auth_config = AuthConfig(
+            debug_mode=DebugMode.DEV,
+            permissions={},
+            groups={},
+        )
+        self.app.add_middleware(SessionContextMiddleware)
+        self.app.include_router(router_module.router)
+        register_exception_handlers(self.app)
 
     def test_create_first_step_through_fastapi(self):
+        """Корректный запрос включает статус из локального каталога."""
+
         entries = json.loads(
             CATALOG_PATH.read_text(encoding="utf-8"),
         )["achievements"]
         first_step = next(
-            item for item in entries
+            item
+            for item in entries
             if item["name"] == "Первый шаг"
         )
 
@@ -46,6 +71,7 @@ class AchievementCreateTests(unittest.TestCase):
             "object_code": first_step["object_code"],
             "data": {
                 "description": first_step["description"],
+                "status": first_step["ui_status"],
             },
         }
         created = Achievement(
@@ -58,7 +84,8 @@ class AchievementCreateTests(unittest.TestCase):
         )
 
         async def check_request():
-            # Подменяем только Registry, сохраняя бизнес-метод create.
+            """Выполнить запрос с локальным сервисным контекстом."""
+
             with (
                 patch.object(settings, "ENVIRONMENT", "local"),
                 patch.object(settings, "AUTH_ENABLED", False),
@@ -80,11 +107,12 @@ class AchievementCreateTests(unittest.TestCase):
                 ) as create,
             ):
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
+                    transport=httpx.ASGITransport(app=self.app),
                     base_url="http://testserver",
                 ) as client:
                     response = await client.post(
                         "/achievements",
+                        headers={"Project-ID": str(PROJECT_ID)},
                         json=payload,
                     )
 
@@ -93,7 +121,6 @@ class AchievementCreateTests(unittest.TestCase):
                     201,
                     response.text,
                 )
-
                 body = response.json()
 
                 self.assertEqual(
@@ -115,9 +142,6 @@ class AchievementCreateTests(unittest.TestCase):
                     settings.VERSION,
                 )
 
-                # Проверки запроса к Registry не ослабляются:
-                # проект и аккаунт берутся из контекста сервиса,
-                # а предметные поля сохраняют исходные значения.
                 create.assert_awaited_once()
                 sent = create.await_args.args[1]
 
@@ -135,19 +159,27 @@ class AchievementCreateTests(unittest.TestCase):
         asyncio.run(check_request())
 
     def test_invalid_payload_is_rejected_before_registry(self):
+        """Неверный UUID отклоняется независимо от проверки статуса."""
+
         async def check_request():
+            """Передать корректный статус, чтобы изолировать UUID."""
+
             with patch.object(
                 achievement_service.registry_client,
                 "create",
                 new_callable=AsyncMock,
             ) as create:
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
+                    transport=httpx.ASGITransport(app=self.app),
                     base_url="http://testserver",
                 ) as client:
                     response = await client.post(
                         "/achievements",
-                        json={"object_item": "not-a-uuid"},
+                        headers={"Project-ID": str(PROJECT_ID)},
+                        json={
+                            "object_item": "not-a-uuid",
+                            "data": {"status": "active"},
+                        },
                     )
 
                 self.assertEqual(

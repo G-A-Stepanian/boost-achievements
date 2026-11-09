@@ -1,8 +1,10 @@
-"""Доменные исключения сервиса достижений Boost.
+"""Доменные исключения каталога и выдач Boost.
 
-Эти классы используются в HTTP-роутерах.
-Сервисный слой генерирует базовые исключения с доменным кодом,
-а роут преобразует их через карты в service_exceptions.py.
+Доменные ошибки формируются на HTTP-границе.
+Ошибки Registry сохраняют категории 424, 503 и 504.
+
+Исключение отсутствующей выдачи, использовавшееся только
+для отмены, удалено. Ошибки действующих операций сохранены.
 """
 
 from fastapi import status
@@ -11,7 +13,7 @@ from app.exceptions.main_exceptions import ServiceException
 
 
 class AchievementException(ServiceException):
-    """Базовое доменное исключение каталога и выдач ачивок."""
+    """Базовое доменное исключение Boost."""
 
     def __init__(
         self,
@@ -27,12 +29,9 @@ class AchievementException(ServiceException):
 
 
 class AchievementNotFound(AchievementException):
-    """Ачивка не найдена или недоступна в текущем проекте."""
+    """Шаблон ачивки не найден или недоступен."""
 
-    def __init__(
-        self,
-        message: str = "Ачивка не найдена",
-    ):
+    def __init__(self, message: str = "Ачивка не найдена"):
         super().__init__(
             status_code=status.HTTP_404_NOT_FOUND,
             code="ACHIEVEMENT_NOT_FOUND",
@@ -41,7 +40,7 @@ class AchievementNotFound(AchievementException):
 
 
 class AchievementNotActive(AchievementException):
-    """Выдавать можно только активные ачивки."""
+    """Шаблон недоступен для новой выдачи."""
 
     def __init__(
         self,
@@ -54,8 +53,47 @@ class AchievementNotActive(AchievementException):
         )
 
 
+class AchievementRegistryError(AchievementException):
+    """Общая ошибка Registry с сохранением HTTP-категории.
+
+    Сообщение выбирается сервером по классифицированному статусу.
+    Сырые сообщения Registry этот класс не принимает.
+    """
+
+    def __init__(
+        self,
+        status_code: int = status.HTTP_424_FAILED_DEPENDENCY,
+    ):
+        messages = {
+            status.HTTP_424_FAILED_DEPENDENCY: (
+                "Ошибка при взаимодействии с реестром"
+            ),
+            status.HTTP_503_SERVICE_UNAVAILABLE: (
+                "Сервис реестров недоступен"
+            ),
+            status.HTTP_504_GATEWAY_TIMEOUT: (
+                "Истёк таймаут обращения к сервису реестров"
+            ),
+        }
+
+        if status_code not in messages:
+            raise ValueError(
+                "Недопустимый HTTP-статус доменной ошибки Registry"
+            )
+
+        super().__init__(
+            status_code=status_code,
+            code="REGISTRY_ERROR",
+            message=messages[status_code],
+        )
+
+
 class AchievementRegistryFormatError(AchievementException):
-    """Registry вернул данные, не соответствующие контракту Boost."""
+    """Конкретная ошибка формата ответа Registry.
+
+    Класс сохраняется для существующих импортов и преобразования
+    по точному типу IncorrectFormatInRegistryException.
+    """
 
     def __init__(
         self,
@@ -68,8 +106,22 @@ class AchievementRegistryFormatError(AchievementException):
         )
 
 
+class AchievementEntityExists(AchievementException):
+    """Стандартный конфликт данных операции записи."""
+
+    def __init__(
+        self,
+        message: str = "Объект уже существует",
+    ):
+        super().__init__(
+            status_code=status.HTTP_409_CONFLICT,
+            code="ENTITY_EXISTS",
+            message=message,
+        )
+
+
 class EmployeeNotFound(AchievementException):
-    """Сотрудник не найден в указанной организации."""
+    """Получатель не найден в указанной организации."""
 
     def __init__(
         self,
@@ -83,7 +135,7 @@ class EmployeeNotFound(AchievementException):
 
 
 class AwardPermissionError(AchievementException):
-    """Операция с выдачами недоступна в текущем контексте."""
+    """Операция выдачи недоступна в текущем контексте."""
 
     def __init__(
         self,

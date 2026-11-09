@@ -1,3 +1,13 @@
+"""Точка входа HTTP-приложения сервиса ачивок Boost.
+
+Модуль управляет общими ресурсами приложения, подключает
+middleware, основные маршруты, документацию и обработчики ошибок.
+
+Отдельный роутер achievement_images больше не регистрируется:
+создание и изменение с изображением выполняются через
+основной роутер achievements.
+"""
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,14 +20,18 @@ from app.libs.nestorlog import init_logger
 from app.libs.session_context import SessionContextMiddleware
 from app.libs.uhttp import HTTPClient
 from app.openapi_docs import setup_openapi_docs
-from app.routers.achievements import router as achievements_router
 from app.routers.achievement_awards import router as awards_router
-from app.routers.achievement_images import router as images_router
+from app.routers.achievements import router as achievements_router
 from app.routers.info import router as info_router
 
 
+# Декоратор создаёт асинхронный контекстный менеджер.
+# Код до yield выполняется при запуске, после yield — при остановке.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Создать и гарантированно закрыть общие ресурсы приложения."""
+
+    # Сохраняем существующий интерфейс доступа к HTTP-клиенту.
     app.requests_client = HTTPClient(
         timeout=settings.UHTTP_TIMEOUT,
         resolve_ip=settings.UHTTP_RESOLVE_IP,
@@ -26,6 +40,8 @@ async def lifespan(app: FastAPI):
         verify_ssl=settings.UHTTP_VERIFY_SSL,
     )
 
+    # Значение None позволяет безопасно закрывать ресурсы,
+    # даже если запуск журналирования завершится ошибкой.
     logger = None
 
     try:
@@ -33,13 +49,18 @@ async def lifespan(app: FastAPI):
             service_name=settings.SERVICE_NAME,
             settings=settings,
         )
+
+        # Авторизация инициализируется существующей библиотекой.
         init_auth(app)
+
+        # Приложение начинает обслуживать HTTP-запросы.
         yield
     finally:
         try:
             if logger is not None:
                 await logger.aclose(timeout=5.0)
         finally:
+            # Закрываем клиент даже при ошибке остановки логирования.
             await app.requests_client.close()
 
 
@@ -50,15 +71,20 @@ app = FastAPI(
     version=settings.VERSION,
 )
 
+# Существующий контекст запроса подключается без изменений.
 app.add_middleware(SessionContextMiddleware)
+
+# Регистрируем только основные роутеры.
+# Маршрутов /achievements/with-image больше нет.
 app.include_router(info_router)
 app.include_router(achievements_router)
 app.include_router(awards_router)
-app.include_router(images_router)
-setup_openapi_docs(app)
 
+# Документация строится после регистрации всех маршрутов.
+setup_openapi_docs(app)
 register_exception_handlers(app)
 
+# Сохраняем существующее преобразование настройки CORS.
 origins = settings.ALLOWED_HOSTS.split()
 
 app.add_middleware(

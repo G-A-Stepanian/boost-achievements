@@ -1,9 +1,11 @@
-"""
-Бизнес-логика выдачи ачивок, просмотра истории и удаления выдачи.
+"""Бизнес-логика выдачи ачивок и чтения истории.
 
-Данные ачивок и факты выдачи хранятся в Registry.
-Принадлежность получателя организации проверяется через Corporation.
-Собственная база данных в этом сервисе не используется.
+Отмена выдачи не поддерживается.
+
+Выдача разрешена только для бизнес-статуса active
+при допустимом техническом состоянии записи Registry.
+
+Изменение статуса шаблона не удаляет существующие выдачи.
 """
 
 from uuid import UUID
@@ -21,6 +23,7 @@ from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
 )
 from app.libs.auth.schema import AccessLevel
 from app.libs.auth.token import token_info
+from app.schemas.achievement import AchievementStatus
 from app.schemas.achievement_award import (
     AchievementAwardCreate,
     AchievementAwardList,
@@ -37,33 +40,27 @@ from app.services.registry.award_client import award_registry_client
 
 
 class AchievementAwardService:
-    """Выполняет проверки перед операциями с выдачами ачивок."""
+    """Проверять контекст, шаблон и получателя перед выдачей."""
 
     def __init__(self, corporation: CorporationClient | None = None):
-        """
-        Принимает клиент Corporation.
+        """Принять клиент организаций либо общий экземпляр."""
 
-        Передача клиента извне позволяет тестировать бизнес-логику
-        без реальных запросов к сервису организаций и сотрудников.
-        """
         self.corporation = corporation or corporation_client
 
     @staticmethod
     def _access_configured(request: Request, permission: str) -> bool:
-        """
-        Проверяет, разрешает ли конфигурация выполнение операции.
+        """Проверить допустимый режим доступа к операции.
 
-        AUTHORIZED требует авторизации в декораторе маршрута.
-        GRANTED дополнительно требует пользовательского права.
-
-        Оба уровня допускаются независимо от debug_mode и окружения.
-        OPEN, отсутствие правила и отключённая авторизация
-        для операций с выдачами не допускаются.
+        Существующая политика AUTHORIZED/GRANTED сохраняется.
+        Отключённая авторизация, OPEN и отсутствие правила
+        не разрешают операции прикладного сервиса выдач.
         """
+
         if not settings.AUTH_ENABLED:
             return False
 
         config = getattr(request.app.state, "auth_config", None)
+
         if config is None:
             return False
 
@@ -79,15 +76,12 @@ class AchievementAwardService:
         request: Request,
         permission: str = "issue_achievement_award",
     ):
-        """
-        Получает проверенный контекст пользователя и организацию.
+        """Получить пользователя и единственную организацию из JWT.
 
-        Значение permission по умолчанию сохраняет совместимость
-        с существующими вызовами authorization_context(request).
-
-        Идентификатор пользователя и организация берутся из JWT,
-        а не из тела запроса. Допускается ровно одна организация.
+        Сигнатура сохраняется для существующих вызовов и тестов.
+        Пользователь и организация не принимаются из тела запроса.
         """
+
         if not AchievementAwardService._access_configured(
             request,
             permission,
@@ -106,6 +100,7 @@ class AchievementAwardService:
             )
 
         organizations = context.organizations or []
+
         if len(organizations) != 1:
             raise ForbiddenException(
                 code="AWARD_PERMISSION_ERROR",
@@ -129,30 +124,23 @@ class AchievementAwardService:
         achievement_id: UUID | None = None,
         employee_id: UUID | None = None,
     ) -> AchievementAwardList:
+        """Вернуть историю выдач с существующими фильтрами.
+
+        Статус шаблона не используется для удаления элементов истории.
+        Обход страниц Registry в этом этапе не добавляется.
         """
-        Возвращает историю выдач проекта.
 
-        Необязательный achievement_id ограничивает исходную
-        выборку одной ачивкой.
-
-        employee_id ограничивает полученные записи профилем
-        получателя. Фильтр применяется до сортировки
-        и вычисления count.
-
-        Сортировка выполняется по времени выдачи:
-        сначала новые записи.
-
-        Полнота исходной выборки определяется существующим
-        Registry-клиентом. Обход страниц Registry здесь
-        не добавляется.
-        """
-        if not self._access_configured(request, "view_achievement_awards"):
+        if not self._access_configured(
+            request,
+            "view_achievement_awards",
+        ):
             raise ForbiddenException(
                 code="AWARD_PERMISSION_ERROR",
                 message="Просмотр истории выдач не настроен",
             )
 
         context = token_info(request)
+
         if context.user_id is None:
             raise ForbiddenException(
                 code="AWARD_PERMISSION_ERROR",
@@ -166,7 +154,10 @@ class AchievementAwardService:
         )
 
         try:
-            awards = [to_achievement_award(result) for result in results]
+            awards = [
+                to_achievement_award(result)
+                for result in results
+            ]
         except (ValueError, TypeError, KeyError):
             raise IncorrectFormatInRegistryException() from None
 
@@ -177,7 +168,10 @@ class AchievementAwardService:
                 if str(award.employee_id) == str(employee_id)
             ]
 
-        awards.sort(key=lambda item: item.granted_at, reverse=True)
+        awards.sort(
+            key=lambda item: item.granted_at,
+            reverse=True,
+        )
 
         return AchievementAwardList(
             count=len(awards),
@@ -189,12 +183,16 @@ class AchievementAwardService:
         request: Request,
         payload: AchievementAwardCreate,
     ):
-        """
-        Проверяет контекст, ачивку и получателя, затем создаёт выдачу.
+        """Проверить доступность шаблона и создать факт выдачи.
 
-        Registry вызывается для создания записи только после
-        успешного завершения всех проверок.
+        Отсутствующий, неизвестный, архивный или черновой
+        бизнес-статус не считается активным.
+
+        Для старых записей отсутствие meta сохраняет прежнее
+        поведение. Если непустые метаданные присутствуют,
+        их технический статус должен быть active.
         """
+
         context, organization_id = self.authorization_context(request)
 
         achievement = await achievement_registry_client.get(
@@ -208,16 +206,30 @@ class AchievementAwardService:
                 message="Ачивка не найдена в проекте",
             )
 
-        if (achievement.data or {}).get("status") != "active" or (
-            achievement.meta and achievement.meta.status != "active"
+        meta = achievement.meta
+
+        # Метаданные могут поступить как модель или как словарь.
+        if isinstance(meta, dict):
+            technical_status = meta.get("status")
+        else:
+            technical_status = getattr(meta, "status", None)
+
+        business_status = (achievement.data or {}).get("status")
+
+        if (
+            business_status != AchievementStatus.ACTIVE.value
+            or (
+                meta
+                and technical_status != "active"
+            )
         ):
             raise FailedValidationException(
                 code="ACHIEVEMENT_NOT_ACTIVE",
                 message="Выдавать можно только активные ачивки",
             )
 
-        # В существующем входном контракте employee_id содержит
-        # идентификатор профиля, а не link_id записи Corporation.
+        # employee_id в контракте Boost — ID профиля,
+        # а не ID записи связи сотрудника в Corporation.
         await self.validate_recipient(
             request,
             profile_id=payload.employee_id,
@@ -242,15 +254,12 @@ class AchievementAwardService:
         profile_id: UUID,
         organization_id: UUID,
     ) -> None:
-        """
-        Проверяет наличие получателя среди сотрудников организации.
+        """Подтвердить принадлежность профиля организации.
 
-        Corporation фильтрует сотрудников по organization_id.
-        Дополнительно проверяются явно возвращённые идентификаторы.
-
-        Если organization_id в записи отсутствует, сохраняется
-        существующая совместимость с фильтром запроса Corporation.
+        Противоречивые ID профиля и явно чужая организация
+        не подтверждают допустимость получателя.
         """
+
         employees = await self.corporation.get_employees_by_organization(
             request,
             organization_id,
@@ -264,7 +273,6 @@ class AchievementAwardService:
                 else None
             )
 
-            # Противоречивая запись не подтверждает получателя.
             if (
                 top_level_profile_id is not None
                 and nested_profile_id is not None
@@ -281,7 +289,6 @@ class AchievementAwardService:
             if employee_profile_id != profile_id:
                 continue
 
-            # Явно указанная чужая организация недопустима.
             if (
                 employee.organization_id is not None
                 and employee.organization_id != organization_id
@@ -295,53 +302,6 @@ class AchievementAwardService:
             message="Сотрудник не найден в указанной организации",
         )
 
-    async def delete(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> None:
-        """
-        Физически удаляет факт выдачи из Registry.
 
-        Перед удалением проверяются контекст пользователя,
-        принадлежность записи проекту и тип объекта.
-        """
-        context, _organization_id = self.authorization_context(
-            request,
-            "delete_achievement_award",
-        )
-
-        if context.project_id is None:
-            raise ForbiddenException(
-                code="AWARD_PERMISSION_ERROR",
-                message="Не найден идентификатор проекта",
-            )
-
-        award = await award_registry_client.get_by_id(
-            request,
-            award_id=award_id,
-        )
-
-        if award is None:
-            raise NotFoundException(
-                code="ACHIEVEMENT_AWARD_NOT_FOUND",
-                message="Факт выдачи ачивки не найден",
-            )
-
-        if award.project_id != context.project_id:
-            raise ForbiddenException(
-                code="AWARD_PERMISSION_ERROR",
-                message="Нельзя удалить выдачу другого проекта",
-            )
-
-        if award.object_type != "boost_achievement_award":
-            raise IncorrectFormatInRegistryException()
-
-        await award_registry_client.delete(
-            request,
-            award_id=award_id,
-        )
-
-
+# Общий экземпляр сохраняет интерфейс действующих роутеров.
 achievement_award_service = AchievementAwardService()

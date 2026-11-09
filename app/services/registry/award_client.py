@@ -1,10 +1,9 @@
-"""Клиент Registry для выдач ачивок.
+"""Клиент Registry для создания выдач и чтения истории.
 
-Клиент создаёт факты выдачи, читает историю, получает запись по ID
-и физически удаляет факт выдачи.
+Отмена выдачи не поддерживается.
+Методы одиночного поиска для отмены и деактивации Result удалены.
 
-Ответы Registry строго сверяются с запросом и фильтрами,
-чтобы не принять чужую или противоречивую запись.
+Ошибки Registry и программные исключения не подавляются.
 """
 
 from typing import Any
@@ -25,18 +24,23 @@ from app.services.base.utils import Method, Timeout
 
 
 class AwardRegistryClient:
+    """Создавать факты выдачи и читать их список через Registry."""
+
     def __init__(self, base_url: str | None = None):
+        """Принять адрес Registry либо использовать настройки."""
+
         self.base_url = (
             base_url or settings.SERVICE_REGISTRY_URL
         ).rstrip("/")
 
     @staticmethod
     def _validate_award(data: Any) -> RegistryAwardResult:
-        """Преобразует ответ Registry в схему факта выдачи."""
+        """Проверить предметную схему созданного результата."""
+
         try:
             return RegistryAwardResult.model_validate(data)
         except ValidationError as exc:
-            raise IncorrectFormatInRegistryException from exc
+            raise IncorrectFormatInRegistryException() from exc
 
     @staticmethod
     def _validate_award_list(
@@ -45,7 +49,8 @@ class AwardRegistryClient:
         project_id: UUID,
         achievement_id: UUID | None,
     ) -> list[RegistryAwardResult]:
-        """Преобразует и проверяет список фактов выдачи."""
+        """Проверить список и соответствие записей фильтрам."""
+
         try:
             rows = data if isinstance(data, list) else data["results"]
 
@@ -70,7 +75,7 @@ class AwardRegistryClient:
                     "Результаты не соответствуют фильтрам",
                 )
         except (KeyError, TypeError, ValueError, ValidationError) as exc:
-            raise IncorrectFormatInRegistryException from exc
+            raise IncorrectFormatInRegistryException() from exc
 
         return results
 
@@ -84,7 +89,8 @@ class AwardRegistryClient:
         granted_by: UUID,
         reason: str | None = None,
     ) -> RegistryAwardResult:
-        """Создаёт факт выдачи ачивки в Registry."""
+        """Создать выдачу и проверить подтверждение Registry."""
+
         award_id = uuid4()
         object_code = f"boost_award_{award_id.hex}"
 
@@ -123,7 +129,7 @@ class AwardRegistryClient:
             or str(data.get("granted_by")) != str(granted_by)
             or data.get("reason") != reason
         ):
-            raise IncorrectFormatInRegistryException
+            raise IncorrectFormatInRegistryException()
 
         return award
 
@@ -134,7 +140,12 @@ class AwardRegistryClient:
         project_id: UUID,
         achievement_id: UUID | None = None,
     ) -> list[RegistryAwardResult]:
-        """Читает историю выдач по проекту или одной ачивке."""
+        """Прочитать историю с существующими фильтрами.
+
+        Ошибка Registry не превращается в пустой список.
+        Существующая работа с пагинацией не изменяется.
+        """
+
         params = {
             "project_id": str(project_id),
             "object_type": "boost_achievement_award",
@@ -157,46 +168,6 @@ class AwardRegistryClient:
             data,
             project_id=project_id,
             achievement_id=achievement_id,
-        )
-
-    async def get_by_id(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> RegistryAwardResult | None:
-        """Получает один факт выдачи по идентификатору.
-
-        Возвращает None, если Registry отдает отсутствие объекта.
-        """
-        try:
-            data = await interact_with_registry(
-                request=request,
-                method=Method.GET,
-                registry_url=self.base_url,
-                registry_name=f"result/{award_id}",
-                active_records=False,
-                timeout=Timeout.MEDIUM,
-            )
-        except Exception:
-            return None
-
-        return self._validate_award(data)
-
-    async def delete(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> None:
-        """Физически удаляет факт выдачи ачивки из Registry."""
-        await interact_with_registry(
-            request=request,
-            method=Method.DELETE,
-            registry_url=self.base_url,
-            registry_name=f"result/{award_id}",
-            active_records=False,
-            timeout=Timeout.MEDIUM,
         )
 
 
