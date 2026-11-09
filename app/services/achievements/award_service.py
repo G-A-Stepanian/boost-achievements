@@ -1,10 +1,11 @@
 """Бизнес-логика выдачи ачивок и чтения истории.
 
+Отмена выдачи не поддерживается.
+
 Выдача разрешена только для бизнес-статуса active
 при допустимом техническом состоянии записи Registry.
 
 Изменение статуса шаблона не удаляет существующие выдачи.
-Удаление механизма отмены выдачи выполняется отдельным этапом.
 """
 
 from uuid import UUID
@@ -51,7 +52,8 @@ class AchievementAwardService:
         """Проверить допустимый режим доступа к операции.
 
         Существующая политика AUTHORIZED/GRANTED сохраняется.
-        Перенастройка административных прав не входит в этап статусов.
+        Отключённая авторизация, OPEN и отсутствие правила
+        не разрешают операции прикладного сервиса выдач.
         """
 
         if not settings.AUTH_ENABLED:
@@ -76,8 +78,8 @@ class AchievementAwardService:
     ):
         """Получить пользователя и единственную организацию из JWT.
 
+        Сигнатура сохраняется для существующих вызовов и тестов.
         Пользователь и организация не принимаются из тела запроса.
-        Существующее ограничение на одну организацию сохраняется.
         """
 
         if not AchievementAwardService._access_configured(
@@ -206,8 +208,7 @@ class AchievementAwardService:
 
         meta = achievement.meta
 
-        # Метаданные могут поступить как Pydantic-модель
-        # или как словарь после внутреннего model_copy.
+        # Метаданные могут поступить как модель или как словарь.
         if isinstance(meta, dict):
             technical_status = meta.get("status")
         else:
@@ -227,8 +228,8 @@ class AchievementAwardService:
                 message="Выдавать можно только активные ачивки",
             )
 
-        # employee_id в контракте Boost — это ID профиля,
-        # а не идентификатор связи сотрудника в Corporation.
+        # employee_id в контракте Boost — ID профиля,
+        # а не ID записи связи сотрудника в Corporation.
         await self.validate_recipient(
             request,
             profile_id=payload.employee_id,
@@ -255,9 +256,8 @@ class AchievementAwardService:
     ) -> None:
         """Подтвердить принадлежность профиля организации.
 
-        Противоречивые идентификаторы профиля не подтверждают
-        получателя. Явная принадлежность другой организации
-        также приводит к отказу.
+        Противоречивые ID профиля и явно чужая организация
+        не подтверждают допустимость получателя.
         """
 
         employees = await self.corporation.get_employees_by_organization(
@@ -302,54 +302,6 @@ class AchievementAwardService:
             message="Сотрудник не найден в указанной организации",
         )
 
-    async def delete(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> None:
-        """Сохранить существующую отмену до отдельного этапа удаления.
 
-        В рамках изменений статусов этот метод не расширяется
-        и его существующее поведение не исправляется.
-        """
-
-        context, _organization_id = self.authorization_context(
-            request,
-            "delete_achievement_award",
-        )
-
-        if context.project_id is None:
-            raise ForbiddenException(
-                code="AWARD_PERMISSION_ERROR",
-                message="Не найден идентификатор проекта",
-            )
-
-        award = await award_registry_client.get_by_id(
-            request,
-            award_id=award_id,
-        )
-
-        if award is None:
-            raise NotFoundException(
-                code="ACHIEVEMENT_AWARD_NOT_FOUND",
-                message="Факт выдачи ачивки не найден",
-            )
-
-        if award.project_id != context.project_id:
-            raise ForbiddenException(
-                code="AWARD_PERMISSION_ERROR",
-                message="Нельзя удалить выдачу другого проекта",
-            )
-
-        if award.object_type != "boost_achievement_award":
-            raise IncorrectFormatInRegistryException()
-
-        await award_registry_client.delete(
-            request,
-            award_id=award_id,
-        )
-
-
-# Общий экземпляр используется существующими HTTP-роутерами.
+# Общий экземпляр сохраняет интерфейс действующих роутеров.
 achievement_award_service = AchievementAwardService()

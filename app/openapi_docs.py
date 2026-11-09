@@ -1,10 +1,12 @@
 """Документация единого HTTP API ачивок.
 
-Сохраняются JSON и multipart на основных POST/PATCH-маршрутах.
+Сохраняются:
+- JSON и multipart основных POST/PATCH-маршрутов;
+- правила бизнес-статусов;
+- логическое удаление шаблона;
+- выдача и история выдач.
 
-При создании обязателен data.status.
-При PATCH статус необязателен и проверяется только при передаче.
-Удаление шаблона задаётся через meta.status=inactive.
+Отмена выдачи не регистрируется и не описывается.
 """
 
 import json
@@ -19,8 +21,8 @@ from app.schemas.achievement import (
 )
 
 
-# Дополняем только зарегистрированные операции.
-# Описания не создают новые маршруты и не меняют проверки доступа.
+# Дополняем только реально зарегистрированные операции.
+# Описания не создают маршруты и не изменяют проверки доступа.
 METHODS = {
     ("get", "/health"): (
         "Проверить состояние сервиса",
@@ -90,7 +92,8 @@ METHODS = {
 }
 
 
-# Пояснения относятся только к существующим полям моделей.
+# Состав DTO не сокращается в этом этапе.
+# Пояснения добавляются только к существующим полям моделей.
 FIELDS = {
     "Achievement": {
         "id": "Уникальный идентификатор ачивки",
@@ -119,7 +122,7 @@ FIELDS = {
 }
 
 
-# Адреса в примерах демонстрационные и не проверяются по сети.
+# Демонстрационные ссылки используются только в документации.
 EXAMPLES = {
     "AchievementCreateRequest": {
         "name": "Первое задание",
@@ -150,13 +153,12 @@ EXAMPLES = {
 }
 
 
-# Маршрут отмены выдачи пока сохраняется:
-# его удаление согласовано как отдельная будущая задача.
+# Путь отмены выдачи удалён. Для выдач остаётся один путь
+# с двумя операциями: GET и POST.
 PROTECTED_PATHS = {
     "/achievements",
     "/achievements/{achievement_id}",
     "/achievement-awards",
-    "/achievement-awards/{award_id}",
 }
 
 HTTP_METHODS = {
@@ -177,13 +179,12 @@ def add_write_body(
     path: str,
     model: type[AchievementCreateRequest] | type[AchievementPatch],
 ) -> None:
-    """Описать JSON и multipart для существующей операции записи.
+    """Описать JSON и multipart существующей операции записи.
 
     Тело разбирается dependency роутера, поэтому модель
     регистрируется в OpenAPI явно.
 
-    Ограничения data.status берутся из модели Pydantic,
-    а не дублируются отдельным независимым списком.
+    Ограничения data.status берутся из Pydantic-модели.
     """
 
     operation = schema.get("paths", {}).get(path, {}).get(method)
@@ -200,8 +201,7 @@ def add_write_body(
         ref_template="#/components/schemas/{model}",
     )
 
-    # Вложенные определения переносятся в общий раздел,
-    # чтобы ссылки оставались корректными.
+    # Переносим определения вложенных моделей в общий раздел.
     definitions = model_schema.pop("$defs", {})
     schemas.update(definitions)
 
@@ -209,8 +209,8 @@ def add_write_body(
     model_schema["example"] = deepcopy(json_example)
     schemas[model.__name__] = model_schema
 
-    # В multipart готовый URL не нужен: его вернёт Storage.
-    # При создании обязательный status из примера сохраняется.
+    # В multipart ссылку определяет Storage.
+    # Обязательный статус создания из примера не удаляется.
     multipart_example = deepcopy(json_example)
     data = multipart_example.get("data")
 
@@ -365,5 +365,5 @@ def setup_openapi_docs(app: FastAPI) -> None:
         app.openapi_schema = schema
         return schema
 
-    # Меняется документация, а не реализация HTTP-маршрутов.
+    # Меняется генерация документации, не обработчики API.
     app.openapi = custom_openapi

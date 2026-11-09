@@ -1,17 +1,11 @@
 """Проверки Registry → сервис → доменная ошибка → HTTP.
 
-Используются:
-- настоящий HTTP-роутер каталога;
-- настоящий AchievementService;
-- настоящий AchievementRegistryClient;
-- настоящая interact_with_registry;
-- настоящие карты исключений и обработчики ошибок.
+Сохраняется проверка стандартных ошибок Registry.
+Удалена только проверка ошибки отмены выдачи.
 
-Подменяются проверенный пользовательский контекст
-и внешний HTTP-клиент приложения.
-
-JWT-авторизация проверяется другими наборами.
-Production-проверки безопасности не изменяются.
+Используются настоящие роутер каталога, сервис,
+Registry-клиент, общий транспортный адаптер и обработчики ошибок.
+Подменяются пользовательский контекст и внешний HTTP-клиент.
 """
 
 import importlib
@@ -25,17 +19,7 @@ from fastapi import FastAPI
 
 from app.config import settings
 from app.exception_handlers import register_exception_handlers
-from app.exceptions.achievement_exceptions import (
-    AchievementAwardNotFound,
-)
-from app.exceptions.main_exceptions import NotFoundException
-from app.exceptions.service_exceptions import (
-    ACHIEVEMENT_AWARD_CODE_MAP,
-    ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
-    ACHIEVEMENT_AWARD_EXCEPTION_MAP,
-)
 from app.libs.auth.schema import AuthConfig, DebugMode
-from app.libs.exceptions import raise_from_code
 from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.schemas.base.token_schemas import TokenInfo
@@ -59,9 +43,6 @@ class RegistryErrorHTTPContractTests(
         self.achievement_id = uuid4()
 
         self.app = FastAPI()
-
-        # Политика относится только к отдельному приложению теста.
-        # Проверенный сервисный контекст задаётся ниже.
         self.app.state.auth_config = AuthConfig(
             debug_mode=DebugMode.DEV,
             permissions={},
@@ -340,37 +321,6 @@ class RegistryErrorHTTPContractTests(
         self.assertEqual(body["data"], [])
         self.assertEqual(body["info"]["count"], 0)
         self.assertEqual(body["info"]["total"], 0)
-
-
-class AwardNotFoundMappingTests(unittest.TestCase):
-    """Проверить различие отсутствия выдачи и отсутствия шаблона.
-
-    Сам сценарий отмены выдачи не изменяется.
-    Проверяется только преобразование существующего кода ошибки.
-    """
-
-    def test_award_not_found_keeps_its_own_domain_code(self):
-        """Код отсутствующей выдачи не заменяется кодом шаблона."""
-
-        source = NotFoundException(
-            code="ACHIEVEMENT_AWARD_NOT_FOUND",
-            message="Факт выдачи ачивки не найден",
-        )
-
-        with self.assertRaises(AchievementAwardNotFound) as caught:
-            raise_from_code(
-                source,
-                ACHIEVEMENT_AWARD_CODE_MAP,
-                ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
-                ACHIEVEMENT_AWARD_EXCEPTION_MAP,
-            )
-
-        self.assertEqual(caught.exception.status_code, 404)
-        self.assertEqual(
-            caught.exception.code,
-            "ACHIEVEMENT_AWARD_NOT_FOUND",
-        )
-        self.assertIs(caught.exception.__cause__, source)
 
 
 if __name__ == "__main__":

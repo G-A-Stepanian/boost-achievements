@@ -1,8 +1,10 @@
 """Доменные исключения каталога и выдач Boost.
 
 Доменные ошибки формируются на HTTP-границе.
-Ошибки Registry сохраняют категории 424, 503 и 504,
-не меняя прикладной код REGISTRY_ERROR.
+Ошибки Registry сохраняют категории 424, 503 и 504.
+
+Исключение отсутствующей выдачи, использовавшееся только
+для отмены, удалено. Ошибки действующих операций сохранены.
 """
 
 from fastapi import status
@@ -33,20 +35,6 @@ class AchievementNotFound(AchievementException):
         super().__init__(
             status_code=status.HTTP_404_NOT_FOUND,
             code="ACHIEVEMENT_NOT_FOUND",
-            message=message,
-        )
-
-
-class AchievementAwardNotFound(AchievementException):
-    """Не найден конкретный факт выдачи, а не шаблон ачивки."""
-
-    def __init__(
-        self,
-        message: str = "Факт выдачи ачивки не найден",
-    ):
-        super().__init__(
-            status_code=status.HTTP_404_NOT_FOUND,
-            code="ACHIEVEMENT_AWARD_NOT_FOUND",
             message=message,
         )
 
@@ -89,8 +77,6 @@ class AchievementRegistryError(AchievementException):
         }
 
         if status_code not in messages:
-            # Неверная категория является ошибкой реализации
-            # преобразования, а не отсутствием предметной записи.
             raise ValueError(
                 "Недопустимый HTTP-статус доменной ошибки Registry"
             )

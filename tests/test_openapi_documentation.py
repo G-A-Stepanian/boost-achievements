@@ -1,13 +1,13 @@
 """Проверки документации единого HTTP API.
 
-Разрешённые дополнения OpenAPI:
+Разрешённые дополнения:
 - описания и примеры;
-- BearerAuth для бизнес-операций;
-- JSON и multipart у двух операций записи;
-- явная регистрация моделей этих операций.
+- BearerAuth бизнес-операций;
+- JSON и multipart двух операций записи;
+- явная регистрация их моделей.
 
-Остальной контракт сравнивается с исходной схемой FastAPI.
-Проверки не обращаются к Registry или Storage.
+Отмена выдачи должна отсутствовать в реальных маршрутах и OpenAPI.
+Остальные параметры, ответы и модели сравниваются с FastAPI.
 """
 
 import asyncio
@@ -25,8 +25,8 @@ from app.schemas.achievement import (
 )
 
 
-# Перечисляем ожидаемые операции независимо от констант
-# модуля документации, чтобы тест мог обнаружить их потерю.
+# Ожидания задаются независимо от модуля документации.
+# После удаления отмены остаются семь бизнес-операций.
 PROTECTED_OPERATIONS = (
     ("get", "/achievements"),
     ("post", "/achievements"),
@@ -35,7 +35,6 @@ PROTECTED_OPERATIONS = (
     ("delete", "/achievements/{achievement_id}"),
     ("get", "/achievement-awards"),
     ("post", "/achievement-awards"),
-    ("delete", "/achievement-awards/{award_id}"),
 )
 
 WRITE_OPERATIONS = (
@@ -43,14 +42,15 @@ WRITE_OPERATIONS = (
     ("patch", "/achievements/{achievement_id}", AchievementPatch),
 )
 
-# Проверяем отсутствие как прежних файловых маршрутов,
-# так и промежуточного варианта API с суффиксом /with-image.
 REMOVED_IMAGE_PATHS = (
     "/achievement-images",
     "/achievements/{achievement_id}/image",
     "/achievements/with-image",
     "/achievements/{achievement_id}/with-image",
 )
+
+# Это отрицательное ожидание: путь не должен существовать.
+REMOVED_AWARD_PATH = "/achievement-awards/{award_id}"
 
 HTTP_METHODS = {
     "get",
@@ -65,14 +65,13 @@ HTTP_METHODS = {
 
 
 class OpenApiDocumentationTests(unittest.TestCase):
-    """Проверить документацию без ослабления остальных контрактов."""
+    """Проверить документацию без ослабления действующих контрактов."""
 
     def assert_write_contract(self, schema):
-        """Проверить разрешённые дополнения операций записи.
+        """Проверить оба транспорта и соответствие примеров моделям.
 
-        Метод вызывается до нормализации схемы, поэтому удаление
-        requestBody из последующего сравнения не скрывает ошибки
-        в типах тела, обязательности полей и ссылках на модели.
+        Проверка выполняется до нормализации общей схемы,
+        чтобы последующее сравнение не скрывало ошибки requestBody.
         """
 
         schemas = schema["components"]["schemas"]
@@ -99,26 +98,24 @@ class OpenApiDocumentationTests(unittest.TestCase):
                     },
                 )
 
-                # Проверяем, что пример JSON действительно
-                # соответствует модели входных данных.
                 model.model_validate(json_body["example"])
 
                 actual_model = deepcopy(schemas[model.__name__])
                 model.model_validate(actual_model.pop("example"))
 
                 expected_model = model.model_json_schema(
-                    ref_template="#/components/schemas/{model}"
+                    ref_template="#/components/schemas/{model}",
                 )
                 definitions = expected_model.pop("$defs", {})
 
-                # Проверяем структуру модели независимо
-                # от примера, добавленного документацией.
                 self.assertEqual(actual_model, expected_model)
 
                 for name, definition in definitions.items():
                     self.assertEqual(schemas[name], definition)
 
-                multipart = body["content"]["multipart/form-data"]["schema"]
+                multipart = body["content"][
+                    "multipart/form-data"
+                ]["schema"]
 
                 self.assertEqual(multipart["type"], "object")
                 self.assertEqual(
@@ -139,24 +136,17 @@ class OpenApiDocumentationTests(unittest.TestCase):
                     properties["payload"]["type"],
                     "string",
                 )
-                self.assertEqual(
-                    properties["file"]["type"],
-                    "string",
-                )
+                self.assertEqual(properties["file"]["type"], "string")
                 self.assertEqual(
                     properties["file"]["format"],
                     "binary",
                 )
 
-                # Пример payload должен разбираться как JSON
-                # и соответствовать той же входной модели.
                 payload = json.loads(
-                    properties["payload"]["example"]
+                    properties["payload"]["example"],
                 )
                 model.model_validate(payload)
 
-                # При загрузке файла демонстрационная ссылка
-                # не должна вводить пользователя в заблуждение.
                 self.assertNotIn(
                     "image_url",
                     payload.get("data", {}),
@@ -173,7 +163,6 @@ class OpenApiDocumentationTests(unittest.TestCase):
         )
         documented = deepcopy(app.openapi())
 
-        # Сначала проверяем всё, что затем нормализуем.
         self.assert_write_contract(documented)
 
         documented_schemes = documented["components"].get(
@@ -205,7 +194,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
             documented_operation = documented["paths"][path][method]
 
             original_security = deepcopy(
-                original_operation.get("security", [])
+                original_operation.get("security", []),
             )
             expected_security = deepcopy(original_security)
             requirement = {"BearerAuth": []}
@@ -216,7 +205,10 @@ class OpenApiDocumentationTests(unittest.TestCase):
             self.assertEqual(
                 documented_operation.get("security"),
                 expected_security,
-                msg=f"Некорректная авторизация: {method.upper()} {path}",
+                msg=(
+                    "Некорректная авторизация: "
+                    f"{method.upper()} {path}"
+                ),
             )
 
             if "security" in original_operation:
@@ -224,24 +216,20 @@ class OpenApiDocumentationTests(unittest.TestCase):
             else:
                 documented_operation.pop("security", None)
 
-        # requestBody двух операций проверен выше.
-        # Для сравнения остальных частей восстанавливаем
-        # только эти строго перечисленные участки.
+        # Нормализуем только явно проверенные дополнения requestBody.
         for method, path, model in WRITE_OPERATIONS:
             original_operation = original["paths"][path][method]
             documented_operation = documented["paths"][path][method]
 
             if "requestBody" in original_operation:
                 documented_operation["requestBody"] = deepcopy(
-                    original_operation["requestBody"]
+                    original_operation["requestBody"],
                 )
             else:
                 documented_operation.pop("requestBody", None)
 
-            # Добавленные модели тоже уже проверены выше.
-            # Существующие модели оставляем для общего сравнения.
             expected_model = model.model_json_schema(
-                ref_template="#/components/schemas/{model}"
+                ref_template="#/components/schemas/{model}",
             )
             added_names = {
                 model.__name__,
@@ -250,10 +238,13 @@ class OpenApiDocumentationTests(unittest.TestCase):
 
             for name in added_names:
                 if name not in original["components"]["schemas"]:
-                    documented["components"]["schemas"].pop(name, None)
+                    documented["components"]["schemas"].pop(
+                        name,
+                        None,
+                    )
 
-        # Нормализуем только текстовые дополнения документации.
-        # Ответы, параметры, заголовки и прочие модели сравниваются.
+        # Текстовые дополнения исключаются из сравнения.
+        # Ответы, параметры и остальные модели не исключаются.
         for schema in (original, documented):
             schema["info"].pop("description", None)
 
@@ -278,7 +269,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
         self.assertEqual(original, documented)
 
     def test_bearer_authorization_is_documented(self):
-        """Проверить BearerAuth у всех восьми бизнес-операций."""
+        """Проверить BearerAuth семи оставшихся бизнес-операций."""
 
         schema = app.openapi()
         bearer = schema["components"]["securitySchemes"]["BearerAuth"]
@@ -297,7 +288,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 self.assertNotIn({}, security)
 
     def test_project_id_is_required_for_business_operations(self):
-        """Project-ID должен быть обязательным UUID и не дублироваться."""
+        """Project-ID остаётся обязательным UUID без дублирования."""
 
         schema = app.openapi()
 
@@ -348,7 +339,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
         self.assertIn("/health", schema["paths"])
 
         async def get_info():
-            """Выполнить запрос внутри процесса без сетевого сервера."""
+            """Выполнить запрос без запуска внешнего сервера."""
 
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -362,7 +353,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
         self.assertIn("service", response.json())
 
     def test_examples_and_descriptions_are_visible(self):
-        """Проверить название операции и пример бизнес-атрибутов."""
+        """Проверить название операции и пример бизнес-данных."""
 
         schema = app.openapi()
 
@@ -381,7 +372,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
         )
 
     def test_image_operations_are_absent_from_openapi(self):
-        """Отдельные файловые URL и старые модели не публикуются."""
+        """Старые файловые пути и модели не публикуются."""
 
         schema = app.openapi()
 
@@ -396,7 +387,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 self.assertNotIn(name, schemas)
 
     def test_image_operations_are_not_registered(self):
-        """Проверить отсутствие старых URL в реальных маршрутах."""
+        """Старые файловые пути отсутствуют в реальных маршрутах."""
 
         registered_paths = {
             getattr(route, "path", None)
@@ -407,8 +398,36 @@ class OpenApiDocumentationTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn(path, registered_paths)
 
+    def test_award_cancellation_is_absent_from_openapi(self):
+        """Отмена не должна возвращаться в опубликованный контракт."""
+
+        schema = app.openapi()
+
+        self.assertNotIn(
+            REMOVED_AWARD_PATH,
+            schema["paths"],
+        )
+        self.assertEqual(
+            set(schema["paths"]["/achievement-awards"])
+            & HTTP_METHODS,
+            {"get", "post"},
+        )
+
+    def test_award_cancellation_is_not_registered(self):
+        """Отмена отсутствует не только в Swagger, но и в роутере."""
+
+        registered_paths = {
+            getattr(route, "path", None)
+            for route in app.routes
+        }
+
+        self.assertNotIn(
+            REMOVED_AWARD_PATH,
+            registered_paths,
+        )
+
     def test_image_url_workflow_is_documented(self):
-        """Сохранить JSON со ссылкой вместе с новым multipart-сценарием."""
+        """Сохранить JSON со ссылкой и существующий multipart."""
 
         schema = app.openapi()
         self.assert_write_contract(schema)
@@ -422,8 +441,6 @@ class OpenApiDocumentationTests(unittest.TestCase):
                     operation.get("description", ""),
                 )
 
-                # JSON-пример должен явно показывать
-                # сохранённую возможность передачи готовой ссылки.
                 example = operation["requestBody"]["content"][
                     "application/json"
                 ]["example"]
@@ -431,7 +448,10 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 image_url = example["data"]["image_url"]
                 self.assertIsInstance(image_url, str)
                 self.assertTrue(image_url)
-                self.assertNotIn("image_file_id", example["data"])
+                self.assertNotIn(
+                    "image_file_id",
+                    example["data"],
+                )
 
                 model_example = schema["components"]["schemas"][
                     model.__name__
@@ -440,5 +460,4 @@ class OpenApiDocumentationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    # Позволяет запускать модуль напрямую через unittest.
     unittest.main()

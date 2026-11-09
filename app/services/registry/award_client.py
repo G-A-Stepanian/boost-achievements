@@ -1,11 +1,9 @@
-"""Клиент Registry для фактов выдачи.
+"""Клиент Registry для создания выдач и чтения истории.
 
-Optional-метод get_by_id возвращает None только после
-классифицированного отсутствия записи общим клиентом.
+Отмена выдачи не поддерживается.
+Методы одиночного поиска для отмены и деактивации Result удалены.
 
 Ошибки Registry и программные исключения не подавляются.
-Существующий DELETE сохраняется до отдельного этапа
-удаления сценария отмены выдачи.
 """
 
 from typing import Any
@@ -26,16 +24,18 @@ from app.services.base.utils import Method, Timeout
 
 
 class AwardRegistryClient:
-    """Создавать и читать факты выдачи через внешний Registry."""
+    """Создавать факты выдачи и читать их список через Registry."""
 
     def __init__(self, base_url: str | None = None):
+        """Принять адрес Registry либо использовать настройки."""
+
         self.base_url = (
             base_url or settings.SERVICE_REGISTRY_URL
         ).rstrip("/")
 
     @staticmethod
     def _validate_award(data: Any) -> RegistryAwardResult:
-        """Проверить предметную схему одиночного результата."""
+        """Проверить предметную схему созданного результата."""
 
         try:
             return RegistryAwardResult.model_validate(data)
@@ -89,7 +89,7 @@ class AwardRegistryClient:
         granted_by: UUID,
         reason: str | None = None,
     ) -> RegistryAwardResult:
-        """Создать факт выдачи и проверить подтверждение Registry."""
+        """Создать выдачу и проверить подтверждение Registry."""
 
         award_id = uuid4()
         object_code = f"boost_award_{award_id.hex}"
@@ -143,7 +143,7 @@ class AwardRegistryClient:
         """Прочитать историю с существующими фильтрами.
 
         Ошибка Registry не превращается в пустой список.
-        Пагинация этим этапом не изменяется.
+        Существующая работа с пагинацией не изменяется.
         """
 
         params = {
@@ -168,56 +168,6 @@ class AwardRegistryClient:
             data,
             project_id=project_id,
             achievement_id=achievement_id,
-        )
-
-    async def get_by_id(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> RegistryAwardResult | None:
-        """Вернуть запись либо None при подтверждённом отсутствии.
-
-        Общий клиент возвращает None только для HTTP 404
-        одиночного GET с raise_not_found=False.
-
-        Остальные исключения передаются вызывающему сервису.
-        """
-
-        data = await interact_with_registry(
-            request=request,
-            method=Method.GET,
-            registry_url=self.base_url,
-            registry_name=f"result/{award_id}",
-            active_records=False,
-            raise_not_found=False,
-            timeout=Timeout.MEDIUM,
-        )
-
-        if data is None:
-            return None
-
-        return self._validate_award(data)
-
-    async def delete(
-        self,
-        request: Request,
-        *,
-        award_id: UUID,
-    ) -> None:
-        """Сохранить существующий вызов деактивации Result.
-
-        Развитие или удаление сценария отмены выдачи
-        не входит в этот этап обработки ошибок.
-        """
-
-        await interact_with_registry(
-            request=request,
-            method=Method.DELETE,
-            registry_url=self.base_url,
-            registry_name=f"result/{award_id}",
-            active_records=False,
-            timeout=Timeout.MEDIUM,
         )
 
 

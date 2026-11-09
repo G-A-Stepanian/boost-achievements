@@ -1,14 +1,13 @@
-"""HTTP API истории, выдачи и удаления ачивок.
+"""HTTP API выдачи ачивок и чтения истории.
 
-Роутер отвечает за маршрутизацию, проверку прав, журналирование
-и преобразование базовых исключений в доменные ошибки Boost.
+Поддерживаются только:
+- GET /achievement-awards;
+- POST /achievement-awards.
 
-Все операции требуют обязательный заголовок Project-ID.
-Его чтение и UUID-валидацию выполняет общий dependency.
+Отмена выдачи не предоставляется.
 
-Стандартный конверт формируется только на HTTP-границе.
-Проверки организации, получателя и идентичности администратора
-остаются в существующем прикладном сервисе.
+Роутер сохраняет проверки прав, журналирование,
+обязательный Project-ID и стандартный конверт ответа.
 """
 
 from typing import Annotated
@@ -33,15 +32,15 @@ from app.schemas.achievement_response_schemas import (
 from app.schemas.base.response_schemas import (
     ResponseDetail,
     ResponseInfo,
-    SuccessfulResponse,
 )
 from app.services.achievements.award_service import (
     achievement_award_service,
 )
 
 
+# Заголовок проверяется общим dependency.
+# Его имя сохраняется для существующего журналирования.
 ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
-
 
 router = APIRouter(
     prefix="/achievement-awards",
@@ -62,17 +61,13 @@ async def get_achievement_awards(
     achievement_id: UUID | None = None,
     employee_id: UUID | None = None,
 ) -> AchievementAwardsResponse:
-    """Получить историю выдач в стандартном конверте.
+    """Получить историю с существующими фильтрами.
 
-    project_id поступает из обязательного заголовка Project-ID.
-    Параметр доступен декоратору журналирования по имени.
+    employee_id содержит ID профиля получателя в Sigma.
+    При передаче обоих фильтров применяются оба ограничения.
 
-    achievement_id ограничивает историю одной ачивкой.
-    employee_id — идентификатор профиля получателя в Sigma.
-    Если переданы оба фильтра, применяются оба ограничения.
-
-    info.count обозначает количество элементов текущего ответа.
-    Способ получения исходной выборки из Registry не меняется.
+    info.count — количество элементов текущего ответа.
+    Получение исходной выборки и пагинация этим этапом не меняются.
     """
 
     try:
@@ -114,14 +109,10 @@ async def issue_achievement_award(
     project_id: ProjectIdHeader,
     payload: AchievementAwardCreate,
 ) -> AchievementAwardResponse:
-    """Выдать ачивку и вернуть созданный факт выдачи.
+    """Создать факт выдачи и вернуть его внутри массива data.
 
-    Заголовок Project-ID проверяется общим dependency.
-    Входная схема не расширяется проектом или администратором:
-    эти значения по-прежнему определяет прикладной сервис.
-
-    HTTP 201 сохраняется. Один созданный объект помещается
-    в список data после успешного выполнения операции.
+    Проект, пользователь и организация определяются сервисом
+    из проверенного контекста, а не из произвольных полей запроса.
     """
 
     try:
@@ -143,49 +134,5 @@ async def issue_achievement_award(
             message="Ачивка успешно выдана",
         ),
         data=[result],
-        info=ResponseInfo(),
-    )
-
-
-@router.delete(
-    "/{award_id}",
-    response_model=SuccessfulResponse,
-    response_model_exclude_none=True,
-)
-@nlog(level="INFO")
-@validate_permissions("delete_achievement_award")
-async def delete_achievement_award(
-    request: Request,
-    project_id: ProjectIdHeader,
-    award_id: UUID,
-) -> SuccessfulResponse:
-    """Физически удалить факт выдачи ачивки из Registry.
-
-    Заголовок Project-ID обязателен.
-    Проверки принадлежности записи проекту остаются в сервисе.
-
-    В ответе возвращается стандартный успешный конверт
-    без предметных данных.
-    """
-
-    try:
-        await achievement_award_service.delete(
-            request,
-            award_id=award_id,
-        )
-    except Exception as exc:
-        raise_from_code(
-            exc,
-            ACHIEVEMENT_AWARD_CODE_MAP,
-            ACHIEVEMENT_AWARD_DEFAULT_EXCEPTION,
-            ACHIEVEMENT_AWARD_EXCEPTION_MAP,
-        )
-
-    return SuccessfulResponse(
-        detail=ResponseDetail(
-            code="OK",
-            message="Выдача ачивки удалена",
-        ),
-        data=[],
         info=ResponseInfo(),
     )

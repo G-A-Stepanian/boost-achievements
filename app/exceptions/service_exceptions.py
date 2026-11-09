@@ -2,12 +2,11 @@
 
 Преобразование по коду выполняется раньше преобразования по типу.
 
-REGISTRY_ERROR соответствует общей доменной ошибке Registry.
-Её HTTP-категория передаётся из базового исключения.
+REGISTRY_ERROR сохраняет HTTP-категорию базового исключения.
+Карта больше не содержит ошибок удалённого сценария отмены.
 """
 
 from app.exceptions.achievement_exceptions import (
-    AchievementAwardNotFound,
     AchievementEntityExists,
     AchievementException,
     AchievementNotActive,
@@ -31,8 +30,7 @@ from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
 )
 
 
-# Общая ошибка Registry не должна автоматически считаться
-# исключительно ошибкой формата ответа.
+# Карты каталога сохраняют существующие коды и категории.
 ACHIEVEMENT_CODE_MAP: dict[str, type[AchievementException]] = {
     "ACHIEVEMENT_NOT_FOUND": AchievementNotFound,
     "ENTITY_EXISTS": AchievementEntityExists,
@@ -54,14 +52,12 @@ ACHIEVEMENT_EXCEPTION_MAP: dict[
 ACHIEVEMENT_DEFAULT_EXCEPTION = AchievementException
 
 
-# Код отсутствующей выдачи отделён от кода отсутствующего шаблона.
-# Сценарий отмены выдачи этим изменением не развивается.
+# В карте выдач остаются только ошибки создания и истории.
 ACHIEVEMENT_AWARD_CODE_MAP: dict[
     str,
     type[AchievementException],
 ] = {
     "ACHIEVEMENT_NOT_FOUND": AchievementNotFound,
-    "ACHIEVEMENT_AWARD_NOT_FOUND": AchievementAwardNotFound,
     "ACHIEVEMENT_NOT_ACTIVE": AchievementNotActive,
     "EMPLOYEE_NOT_FOUND": EmployeeNotFound,
     "ENTITY_EXISTS": AchievementEntityExists,

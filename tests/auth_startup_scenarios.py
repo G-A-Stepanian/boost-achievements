@@ -1,15 +1,16 @@
 """Изолированные сценарии запуска приложения с авторизацией.
 
-Модуль запускается в отдельном процессе с AUTH_ENABLED=true,
-поскольку реализация библиотеки auth выбирается при импорте.
+Запускаются отдельным процессом с AUTH_ENABLED=true:
+реализация библиотеки auth выбирается при импорте.
 
-Проверяется:
+Проверяются:
 - загрузка корректного YAML;
-- отказ запуска при некорректной конфигурации;
-- закрытие HTTP-клиента и журналирования;
-- ожидаемая политика примера auth.example.yml.
+- отказ запуска при ошибках конфигурации;
+- закрытие ресурсов приложения;
+- независимый ожидаемый набор правил auth.example.yml.
 
-Внешние HTTP-ресурсы и журналирование заменяются заглушками.
+В политике присутствует логическое удаление шаблона ачивки.
+Отмена факта выдачи не поддерживается.
 """
 
 import importlib
@@ -23,8 +24,8 @@ from app.config import settings
 from app.libs.auth.schema import AccessLevel, DebugMode
 
 
-# Подмена настройки после импорта auth не переключает уже
-# загруженную реализацию, поэтому требуем правильный режим запуска.
+# Изменение настройки после импорта библиотеки не переключает
+# уже выбранную реализацию декораторов.
 if not settings.AUTH_ENABLED:
     raise RuntimeError(
         "Startup-сценарии необходимо запускать с AUTH_ENABLED=true"
@@ -37,7 +38,11 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
     """Проверить жизненный цикл без внешних сервисов."""
 
     def setUp(self):
-        """Подготовить временную конфигурацию и заглушки ресурсов."""
+        """Подготовить временную конфигурацию и заглушки ресурсов.
+
+        Файлы проекта и рабочая конфигурация стенда не изменяются.
+        Каждый тест получает собственный временный каталог.
+        """
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -46,9 +51,7 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
         self.auth_path = self.directory / "auth.yml"
         self.lifecycle_events = []
 
-        # ENVIRONMENT относится к окружению приложения,
-        # а debug_mode внутри YAML — к политике библиотеки auth.
-        # Эти настройки не следует смешивать.
+        # Окружение приложения и debug_mode политики — разные настройки.
         settings_patch = patch.multiple(
             settings,
             AUTH_ENABLED=True,
@@ -84,7 +87,7 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
         self.logger_factory = logger_patch.start()
         self.addCleanup(logger_patch.stop)
 
-        # Убираем состояние предыдущего запуска между сценариями.
+        # Предыдущий сценарий не должен влиять на загрузку политики.
         if hasattr(main.app.state, "auth_config"):
             del main.app.state.auth_config
 
@@ -99,12 +102,16 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
         self.lifecycle_events.append("client_closed")
 
     def write_auth(self, content):
-        """Создать только временный YAML конкретного теста."""
+        """Записать только временный YAML текущего теста."""
 
         self.auth_path.write_text(content, encoding="utf-8")
 
     def write_valid_auth(self):
-        """Подготовить минимальную корректную политику."""
+        """Подготовить минимальную корректную тестовую политику.
+
+        GRANTED здесь относится только к временному YAML теста:
+        проверка поддержки этого уровня не меняет auth.example.yml.
+        """
 
         self.write_auth(
             "debug_mode: PROD\n"
@@ -209,11 +216,13 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assert_resources_closed()
 
     async def test_example_auth_file_loaded_with_expected_rules(self):
-        """Пример содержит строгий режим и явные правила API.
+        """Проверить независимый ожидаемый набор правил примера.
 
-        Ожидаемые значения заданы независимо от YAML.
-        Тест не подстраивается под содержимое файла автоматически,
-        иначе случайное ослабление политики осталось бы незамеченным.
+        Логическое удаление шаблона разрешено авторизованному
+        пользователю согласно текущему решению команды.
+
+        Правило отмены выдачи отсутствует.
+        Ожидания заданы явно, а не вычисляются из проверяемого YAML.
         """
 
         root = Path(__file__).resolve().parents[1]
@@ -225,10 +234,10 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
             "get_achievement": AccessLevel.AUTHORIZED,
             "create_achievement": AccessLevel.AUTHORIZED,
             "update_achievement": AccessLevel.AUTHORIZED,
+            "delete_achievement": AccessLevel.AUTHORIZED,
             "upload_achievement_image": AccessLevel.AUTHORIZED,
             "view_achievement_awards": AccessLevel.AUTHORIZED,
             "issue_achievement_award": AccessLevel.AUTHORIZED,
-            "delete_achievement_award": AccessLevel.AUTHORIZED,
         }
 
         with patch.object(
@@ -239,8 +248,6 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
             async with main.app.router.lifespan_context(main.app):
                 config = main.app.state.auth_config
 
-                # PROD сохраняется: ради теста не переключаем
-                # пример в режим с более свободной политикой.
                 self.assertEqual(
                     config.debug_mode,
                     DebugMode.PROD,
@@ -255,6 +262,5 @@ class AuthStartupTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__ == "__main__":
-    # Этот файл также вызывается отдельным процессом
-    # из test_auth_startup_isolated.py.
+    # Файл вызывается отдельным процессом из теста-обёртки.
     unittest.main()
