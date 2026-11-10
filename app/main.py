@@ -3,9 +3,9 @@
 Модуль управляет общими ресурсами приложения, подключает
 middleware, основные маршруты, документацию и обработчики ошибок.
 
-Отдельный роутер achievement_images больше не регистрируется:
-создание и изменение с изображением выполняются через
-основной роутер achievements.
+Создание и изменение ачивок принимают JSON.
+Изображение передаётся готовой ссылкой в data.image_url.
+Приём файлов и загрузка в Storage сервисом BOOST не выполняются.
 """
 
 from contextlib import asynccontextmanager
@@ -74,8 +74,8 @@ app = FastAPI(
 # Существующий контекст запроса подключается без изменений.
 app.add_middleware(SessionContextMiddleware)
 
-# Регистрируем только основные роутеры.
-# Маршрутов /achievements/with-image больше нет.
+# Регистрируем служебные маршруты, каталог и операции выдачи.
+# Отдельных маршрутов приёма и загрузки файлов нет.
 app.include_router(info_router)
 app.include_router(achievements_router)
 app.include_router(awards_router)

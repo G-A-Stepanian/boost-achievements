@@ -1,9 +1,20 @@
 """Проверки сохранения готовой ссылки изображения.
 
 Используется настоящий AchievementService.
-Контекст авторизации и Registry заменяются тестовыми объектами.
+Контекст авторизации и граница Registry заменяются тестовыми объектами.
+
+Проверяется:
+- передача готовой ссылки при создании;
+- создание без изображения;
+- замена ссылки без потери остальных бизнес-атрибутов;
+- отсутствие изменения data при PATCH только названия;
+- сохранение ссылки при изменении других бизнес-полей;
+- отсутствие очистки данных при передаче пустого data;
+- запрет изменения чужой или удалённой ачивки.
 
 Файловое хранилище и внешние HTTP-сервисы не вызываются.
+Проверки относятся к логике сервиса и аргументам Registry-клиента,
+а не к фактическому сохранению в работающем внешнем Registry.
 """
 
 import unittest
@@ -133,7 +144,10 @@ class AchievementImageUrlTests(unittest.IsolatedAsyncioTestCase):
         actual_request, registry_payload = call.args
 
         self.assertIs(actual_request, self.request)
-        self.assertIsInstance(registry_payload, AchievementCreate)
+        self.assertIsInstance(
+            registry_payload,
+            AchievementCreate,
+        )
         self.assertEqual(
             registry_payload.project_id,
             self.project_id,
@@ -142,17 +156,26 @@ class AchievementImageUrlTests(unittest.IsolatedAsyncioTestCase):
             registry_payload.account_id,
             self.account_id,
         )
-        self.assertEqual(registry_payload.name, payload.name)
+        self.assertEqual(
+            registry_payload.name,
+            payload.name,
+        )
         self.assertEqual(
             registry_payload.object_code,
             payload.object_code,
         )
-        self.assertEqual(registry_payload.data, payload.data)
+        self.assertEqual(
+            registry_payload.data,
+            payload.data,
+        )
         self.assertEqual(
             registry_payload.data["image_url"],
             self.new_image_url,
         )
-        self.assertNotIn("image_file_id", registry_payload.data)
+        self.assertNotIn(
+            "image_file_id",
+            registry_payload.data,
+        )
 
         self.assertIs(result, created)
         self.registry.get.assert_not_awaited()
@@ -191,6 +214,7 @@ class AchievementImageUrlTests(unittest.IsolatedAsyncioTestCase):
         self.registry.patch.assert_awaited_once()
 
         call = self.registry.patch.await_args
+
         self.assertEqual(call.kwargs, {})
         self.assertEqual(len(call.args), 3)
 
@@ -198,18 +222,200 @@ class AchievementImageUrlTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(actual_request, self.request)
         self.assertEqual(actual_id, self.achievement_id)
-        self.assertIsInstance(registry_payload, AchievementPatch)
+        self.assertIsInstance(
+            registry_payload,
+            AchievementPatch,
+        )
         self.assertEqual(
             registry_payload.model_dump(exclude_none=True),
             {"data": expected_data},
         )
-        self.assertNotIn("image_file_id", registry_payload.data)
-        self.assertEqual(current.data, original_data)
+        self.assertNotIn(
+            "image_file_id",
+            registry_payload.data,
+        )
+        self.assertEqual(
+            current.data,
+            original_data,
+        )
         self.assertEqual(
             payload.data,
             {"image_url": self.new_image_url},
         )
         self.assertIs(result, updated)
+        self.registry.create.assert_not_awaited()
+
+    async def test_patch_name_only_does_not_overwrite_image_data(self):
+        """При изменении названия не отправлять очистку data.
+
+        Если входной PATCH не содержит data, сервис не должен
+        добавлять data=None или заменять бизнес-атрибуты пустым
+        словарём в передаваемом Registry изменении.
+        """
+
+        current = self.make_achievement()
+        original_data = dict(current.data)
+
+        payload = AchievementPatch(
+            name="Обновлённое название",
+        )
+        updated = current.model_copy(
+            update={"name": payload.name},
+        )
+
+        self.registry.get.return_value = current
+        self.registry.patch.return_value = updated
+
+        result = await self.service.patch(
+            self.request,
+            self.achievement_id,
+            payload,
+        )
+
+        self.registry.get.assert_awaited_once_with(
+            self.request,
+            self.achievement_id,
+        )
+        self.registry.patch.assert_awaited_once()
+
+        call = self.registry.patch.await_args
+
+        self.assertEqual(call.kwargs, {})
+        self.assertEqual(len(call.args), 3)
+
+        actual_request, actual_id, registry_payload = call.args
+
+        self.assertIs(actual_request, self.request)
+        self.assertEqual(actual_id, self.achievement_id)
+        self.assertIsInstance(
+            registry_payload,
+            AchievementPatch,
+        )
+        self.assertEqual(
+            registry_payload.model_dump(exclude_none=True),
+            {"name": "Обновлённое название"},
+        )
+        self.assertIsNone(registry_payload.data)
+
+        self.assertEqual(current.data, original_data)
+        self.assertEqual(
+            current.data["image_url"],
+            self.old_image_url,
+        )
+        self.assertIsNone(payload.data)
+        self.assertIs(result, updated)
+        self.registry.create.assert_not_awaited()
+
+    async def test_patch_other_data_preserves_existing_image_url(self):
+        """Изменить описание, сохранив ссылку и остальные поля."""
+
+        current = self.make_achievement()
+        original_data = dict(current.data)
+
+        payload = AchievementPatch(
+            data={
+                "description": "Обновлённое описание",
+            },
+        )
+        expected_data = {
+            **original_data,
+            "description": "Обновлённое описание",
+        }
+        updated = current.model_copy(
+            update={"data": expected_data},
+        )
+
+        self.registry.get.return_value = current
+        self.registry.patch.return_value = updated
+
+        result = await self.service.patch(
+            self.request,
+            self.achievement_id,
+            payload,
+        )
+
+        self.registry.get.assert_awaited_once_with(
+            self.request,
+            self.achievement_id,
+        )
+        self.registry.patch.assert_awaited_once()
+
+        registry_payload = self.registry.patch.await_args.args[2]
+
+        self.assertIsInstance(
+            registry_payload,
+            AchievementPatch,
+        )
+        self.assertEqual(
+            registry_payload.model_dump(exclude_none=True),
+            {"data": expected_data},
+        )
+        self.assertEqual(
+            registry_payload.data["image_url"],
+            self.old_image_url,
+        )
+        self.assertEqual(
+            registry_payload.data["status"],
+            original_data["status"],
+        )
+        self.assertEqual(
+            registry_payload.data["criterion"],
+            original_data["criterion"],
+        )
+
+        self.assertEqual(current.data, original_data)
+        self.assertEqual(
+            payload.data,
+            {"description": "Обновлённое описание"},
+        )
+        self.assertIs(result, updated)
+        self.registry.create.assert_not_awaited()
+
+    async def test_patch_empty_data_preserves_existing_image_url(self):
+        """Пустой словарь data не очищает сохранённые атрибуты.
+
+        Существующий контракт использует объединение словарей.
+        Поэтому data={} не является командой удалить изображение
+        или остальные бизнес-данные.
+        """
+
+        current = self.make_achievement()
+        original_data = dict(current.data)
+
+        payload = AchievementPatch(data={})
+
+        self.registry.get.return_value = current
+        self.registry.patch.return_value = current
+
+        result = await self.service.patch(
+            self.request,
+            self.achievement_id,
+            payload,
+        )
+
+        self.registry.get.assert_awaited_once_with(
+            self.request,
+            self.achievement_id,
+        )
+        self.registry.patch.assert_awaited_once()
+
+        registry_payload = self.registry.patch.await_args.args[2]
+
+        self.assertIsInstance(
+            registry_payload,
+            AchievementPatch,
+        )
+        self.assertEqual(
+            registry_payload.model_dump(exclude_none=True),
+            {"data": original_data},
+        )
+        self.assertEqual(
+            registry_payload.data["image_url"],
+            self.old_image_url,
+        )
+        self.assertEqual(current.data, original_data)
+        self.assertEqual(payload.data, {})
+        self.assertIs(result, current)
         self.registry.create.assert_not_awaited()
 
     async def test_create_without_image_is_supported(self):
@@ -240,13 +446,27 @@ class AchievementImageUrlTests(unittest.IsolatedAsyncioTestCase):
 
         self.registry.create.assert_awaited_once()
         call = self.registry.create.await_args
+
         self.assertEqual(len(call.args), 2)
 
         registry_payload = call.args[1]
-        self.assertIsInstance(registry_payload, AchievementCreate)
-        self.assertEqual(registry_payload.data, payload.data)
-        self.assertNotIn("image_url", registry_payload.data)
-        self.assertNotIn("image_file_id", registry_payload.data)
+
+        self.assertIsInstance(
+            registry_payload,
+            AchievementCreate,
+        )
+        self.assertEqual(
+            registry_payload.data,
+            payload.data,
+        )
+        self.assertNotIn(
+            "image_url",
+            registry_payload.data,
+        )
+        self.assertNotIn(
+            "image_file_id",
+            registry_payload.data,
+        )
 
         self.assertIs(result, created)
         self.registry.get.assert_not_awaited()
