@@ -12,8 +12,11 @@ debug_mode: PROD
 #   Требуется действительный пользовательский токен.
 #   Отдельное одноимённое право пользователя не проверяется.
 #
-# На текущем этапе сохраняется согласованный режим AUTHORIZED
+# Согласованный режим AUTHORIZED сохраняется
 # для операций управления ачивками и их выдачи.
+#
+# Изображения загружаются вне сервиса BOOST.
+# Backend принимает готовую ссылку в JSON ачивки.
 permissions:
   # Служебная проверка доступности.
   get_health: OPEN
@@ -22,27 +25,21 @@ permissions:
   get_achievements: AUTHORIZED
   get_achievement: AUTHORIZED
 
-  # JSON и multipart используют одинаковый код создания.
+  # Создание шаблона из application/json.
   create_achievement: AUTHORIZED
 
-  # JSON и multipart используют одинаковый код изменения.
+  # Частичное изменение шаблона из application/json.
   update_achievement: AUTHORIZED
 
-  # Логическое удаление шаблона ачивки:
+  # Логическое удаление шаблона:
   # DELETE /achievements/{achievement_id}.
   #
   # Backend устанавливает meta.status = inactive.
-  # Существующие факты выдачи не удаляются.
-  #
-  # Это не отмена выдачи: соответствующего правила
-  # и HTTP-маршрута в backend больше нет.
+  # Существующие факты выдачи и файлы не удаляются.
   delete_achievement: AUTHORIZED
 
-  # Существующее правило совместимости сохраняется.
-  # Наличие правила само по себе не создаёт HTTP-маршрут.
-  upload_achievement_image: AUTHORIZED
-
   # Поддерживаемые операции с фактами выдачи.
+  # Отмена выдачи не предоставляется.
   view_achievement_awards: AUTHORIZED
   issue_achievement_award: AUTHORIZED
 

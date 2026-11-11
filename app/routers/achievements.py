@@ -1,24 +1,22 @@
-"""Единый HTTP API каталога ачивок.
+"""HTTP API каталога ачивок.
 
-Создание и изменение поддерживают два формата тела:
-- application/json: данные без загрузки файла;
-- multipart/form-data: JSON-строка payload и изображение file.
+Создание и изменение принимают только application/json.
 
-Отдельные маршруты /with-image в этом роутере не регистрируются.
+Изображение загружается вне сервиса BOOST. В запрос создания
+или изменения передаётся готовая ссылка в data.image_url.
 
-Обязанности модуля:
-- объявление обязательного заголовка Project-ID;
-- подключение авторизации и журналирования;
-- проверка формата входящего запроса;
-- передача данных обычному сервису или сервису изображений;
-- формирование стандартных ответов API.
+Этот модуль:
+- объявляет обязательный заголовок Project-ID;
+- подключает авторизацию и журналирование;
+- проверяет тип и содержимое входящего JSON;
+- вызывает существующий сервис каталога;
+- формирует стандартные ответы API.
 
-Проверка содержимого изображения и взаимодействие со Storage
-повторно не реализуются: используются существующие функции.
+Приём файлов, разбор multipart и обращения к Storage
+в обработчиках каталога отсутствуют.
 """
 
-from contextlib import asynccontextmanager
-from typing import Annotated, AsyncIterator
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import (
@@ -31,13 +29,9 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
-from starlette.datastructures import UploadFile
 
 from app.dependencies.project_id import get_project_id
-from app.exceptions.main_exceptions import (
-    BadRequestException,
-    ServiceException,
-)
+from app.exceptions.main_exceptions import ServiceException
 from app.exceptions.service_exceptions import (
     ACHIEVEMENT_CODE_MAP,
     ACHIEVEMENT_DEFAULT_EXCEPTION,
@@ -46,11 +40,6 @@ from app.exceptions.service_exceptions import (
 from app.libs.auth import validate_permissions
 from app.libs.exceptions import raise_from_code
 from app.libs.nestorlog import nlog
-from app.routers.achievement_images import (
-    get_image_service,
-    raise_image_error,
-    read_image,
-)
 from app.schemas.achievement import (
     AchievementCreateRequest,
     AchievementPatch,
@@ -66,13 +55,14 @@ from app.schemas.base.response_schemas import (
 from app.services.achievements.service import achievement_service
 
 
-# Зависимость объявляет обязательный UUID в заголовке Project-ID.
-# Проверенный пользовательский контекст остаётся обязанностью
-# существующей авторизации и сервисного слоя.
+# Зависимость сохраняет обязательный UUID в заголовке Project-ID.
+# Соответствие проекта пользовательскому контексту проверяется
+# существующей авторизацией и прикладным сервисом.
 ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
 
-# Роутер объединяет чтение, создание, изменение и удаление.
-# Формат тела определяется только для операций записи.
+
+# URL и группа документации остаются прежними.
+# Отдельные файловые маршруты здесь не регистрируются.
 router = APIRouter(
     prefix="/achievements",
     tags=["Achievements"],
@@ -82,9 +72,11 @@ router = APIRouter(
 def get_media_type(request: Request) -> str:
     """Получить тип содержимого без дополнительных параметров.
 
-    Например, из multipart/form-data; boundary=... извлекается
-    только multipart/form-data. Сам boundary остаётся в запросе
-    и используется стандартным парсером Starlette.
+    Например, application/json; charset=utf-8 определяется
+    как application/json.
+
+    Отсутствующий Content-Type не подменяется автоматически:
+    операции записи требуют явно указанного JSON-формата.
     """
 
     return (
@@ -96,12 +88,12 @@ def get_media_type(request: Request) -> str:
 
 
 def raise_payload_validation(exc: ValidationError) -> None:
-    """Передать ошибки модели стандартному обработчику FastAPI.
+    """Передать ошибку модели общему обработчику валидации.
 
-    Добавляем body к расположению ошибочного поля, чтобы сохранить
-    привычную структуру ошибок проверки HTTP-запроса.
+    Префикс body сохраняет расположение ошибки входного поля.
 
-    Исходное тело запроса в исключение отдельно не передаётся.
+    Общий обработчик RequestValidationError возвращает безопасный
+    BAD_REQUEST без публикации исходного тела и значений полей.
     """
 
     errors = []
@@ -114,117 +106,73 @@ def raise_payload_validation(exc: ValidationError) -> None:
     raise RequestValidationError(errors) from None
 
 
-@asynccontextmanager
-async def parsed_payload(
+async def parse_json_payload(
     request: Request,
     model: type[AchievementCreateRequest] | type[AchievementPatch],
-) -> AsyncIterator[AchievementCreateRequest | AchievementPatch]:
-    """Проверить тело запроса и обеспечить закрытие multipart-файлов.
+) -> AchievementCreateRequest | AchievementPatch:
+    """Проверить JSON-запрос по соответствующей входной модели.
 
-    Для JSON проверяется исходное тело по соответствующей модели.
+    Сначала проверяется Content-Type. Multipart, обычные формы
+    и произвольный текст не разбираются и не передаются сервису.
 
-    Для multipart разрешены ровно два поля:
-    - payload: строка с JSON;
-    - file: один загруженный файл.
+    Данные ачивки передаются непосредственно JSON-объектом:
+    дополнительная обёртка payload не используется.
 
-    Контекст формы остаётся открытым до завершения обработчика.
-    Поэтому временный файл закрывается и при успехе, и при ошибке,
-    в том числе при отказе авторизации после разбора зависимостей.
+    Проверка бизнес-статуса остаётся внутри существующих моделей.
+    Отдельная проверка или загрузка изображения здесь не выполняется.
     """
 
-    media_type = get_media_type(request)
-
-    if media_type == "application/json":
-        try:
-            payload = model.model_validate_json(await request.body())
-        except ValidationError as exc:
-            raise_payload_validation(exc)
-
-        yield payload
-        return
-
-    if media_type != "multipart/form-data":
+    if get_media_type(request) != "application/json":
         raise ServiceException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             code="UNSUPPORTED_MEDIA_TYPE",
-            message=(
-                "Используйте application/json "
-                "или multipart/form-data"
-            ),
+            message="Используйте application/json",
         )
 
-    # Ограничиваем количество полей и файлов multipart.
-    # Общий размер HTTP-тела необходимо дополнительно ограничить
-    # на уровне прокси или ASGI-инфраструктуры.
-    async with request.form(max_files=1, max_fields=1) as form:
-        items = list(form.multi_items())
-
-        # Проверяем и названия, и число элементов:
-        # повторяющиеся поля не должны молча перезаписывать друг друга.
-        if (
-            len(items) != 2
-            or len(form.getlist("payload")) != 1
-            or len(form.getlist("file")) != 1
-        ):
-            raise BadRequestException(
-                code="ACHIEVEMENT_MULTIPART_INVALID",
-                message=(
-                    "Передайте ровно одно поле payload "
-                    "и один файл file"
-                ),
-            )
-
-        raw_payload = form.get("payload")
-        uploaded_file = form.get("file")
-
-        if not isinstance(raw_payload, str):
-            raise BadRequestException(
-                code="ACHIEVEMENT_PAYLOAD_INVALID",
-                message="Поле payload должно содержать JSON-строку",
-            )
-
-        if not isinstance(uploaded_file, UploadFile):
-            raise BadRequestException(
-                code="ACHIEVEMENT_FILE_REQUIRED",
-                message="Поле file должно содержать изображение",
-            )
-
-        try:
-            payload = model.model_validate_json(raw_payload)
-        except ValidationError as exc:
-            raise_payload_validation(exc)
-
-        yield payload
+    try:
+        return model.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise_payload_validation(exc)
 
 
 async def parse_create_payload(
     request: Request,
-) -> AsyncIterator[AchievementCreateRequest]:
-    """Подготовить данные создания и управлять ресурсами формы.
+) -> AchievementCreateRequest:
+    """Подготовить проверенную модель создания ачивки.
 
-    Зависимость с yield сохраняет multipart-файл открытым на время
-    выполнения обработчика. Закрытие выполняет parsed_payload.
+    Модель требует data.status и сохраняет существующий
+    расширяемый состав остальных бизнес-атрибутов.
     """
 
-    async with parsed_payload(request, AchievementCreateRequest) as payload:
-        yield payload
+    return await parse_json_payload(
+        request,
+        AchievementCreateRequest,
+    )
 
 
 async def parse_patch_payload(
     request: Request,
-) -> AsyncIterator[AchievementPatch]:
-    """Подготовить данные изменения с тем же управлением ресурсами."""
+) -> AchievementPatch:
+    """Подготовить проверенную модель частичного изменения.
 
-    async with parsed_payload(request, AchievementPatch) as payload:
-        yield payload
+    Отсутствующие поля не становятся обязательными.
+    В частности, обычный PATCH не требует повторной передачи
+    бизнес-статуса или ссылки изображения.
+    """
+
+    return await parse_json_payload(
+        request,
+        AchievementPatch,
+    )
 
 
-# Эти зависимости возвращают обычные модели ачивки.
-# HTTP-обработчики не получают отдельную транспортную обёртку.
+# Проверку JSON выполняют зависимости, а не отдельный Body-параметр.
+# Поэтому requestBody явно описывается в app/openapi_docs.py.
 CreatePayload = Annotated[
     AchievementCreateRequest,
     Depends(parse_create_payload),
 ]
+
 PatchPayload = Annotated[
     AchievementPatch,
     Depends(parse_patch_payload),
@@ -232,7 +180,12 @@ PatchPayload = Annotated[
 
 
 def raise_catalog_error(exc: Exception) -> None:
-    """Преобразовать ошибку через существующие карты каталога."""
+    """Преобразовать ошибку через существующие карты каталога.
+
+    Сохраняются доменные коды и категории HTTP-ответов.
+    Отдельное преобразование ошибок файлового хранилища
+    больше не требуется.
+    """
 
     raise_from_code(
         exc,
@@ -242,74 +195,8 @@ def raise_catalog_error(exc: Exception) -> None:
     )
 
 
-async def write_achievement(
-    request: Request,
-    payload: AchievementCreateRequest | AchievementPatch,
-    achievement_id: UUID | None = None,
-):
-    """Выбрать обычную запись или запись с загрузкой изображения.
-
-    Отсутствие achievement_id означает создание.
-    Наличие achievement_id означает частичное изменение.
-
-    Для JSON сервис изображений даже не создаётся:
-    локальный сценарий без авторизации остаётся прежним.
-
-    Для multipart сохраняется требование включённой авторизации.
-    Полученный файл читается из уже разобранной и закэшированной
-    формы; повторного чтения сетевого тела не происходит.
-    """
-
-    if get_media_type(request) == "application/json":
-        try:
-            if achievement_id is None:
-                return await achievement_service.create(request, payload)
-
-            return await achievement_service.patch(
-                request,
-                achievement_id,
-                payload,
-            )
-        except Exception as exc:
-            raise_catalog_error(exc)
-
-    try:
-        # Проверка режима авторизации выполняется до загрузки файла
-        # во внешнее хранилище.
-        service = get_image_service()
-
-        # Зависимость уже проверила наличие файла и его тип.
-        form = await request.form()
-        uploaded_file = form["file"]
-
-        # Проверка размера, формата и декодирования остаётся
-        # в существующей функции read_image.
-        content, content_type = await read_image(uploaded_file)
-
-        if achievement_id is None:
-            return await service.create(
-                request,
-                payload,
-                content=content,
-                content_type=content_type,
-            )
-
-        return await service.patch(
-            request,
-            achievement_id,
-            payload,
-            content=content,
-            content_type=content_type,
-        )
-    except Exception as exc:
-        # Ошибки Storage и неопределённый результат сохранения
-        # преобразуются существующим механизмом без повторной
-        # загрузки и без раскрытия внешних ответов.
-        raise_image_error(exc)
-
-
-# Декоратор router регистрирует маршрут.
-# nlog сохраняет существующее журналирование.
+# router.get регистрирует существующую операцию каталога.
+# nlog сохраняет журналирование вызова.
 # validate_permissions сохраняет проверку доступа по имени функции.
 @router.get(
     "",
@@ -328,7 +215,13 @@ async def get_achievements(
     ordering: str | None = None,
     object_code: str | None = None,
 ) -> AchievementsResponse:
-    """Получить каталог с фильтрацией и пагинацией."""
+    """Получить каталог с существующей фильтрацией и пагинацией.
+
+    Количество объектов текущего ответа передаётся в info.count,
+    общее количество — в info.total.
+
+    Параметры поиска и сортировки передаются сервису без изменений.
+    """
 
     _ = project_id
 
@@ -359,6 +252,8 @@ async def get_achievements(
     )
 
 
+# Карточка сохраняет прежний URL и массив из одного объекта.
+# Проверки доступа и журналирование остаются подключёнными.
 @router.get(
     "/{achievement_id}",
     response_model=AchievementResponse,
@@ -372,12 +267,15 @@ async def get_achievement(
     project_id: ProjectIdHeader,
     achievement_id: UUID,
 ) -> AchievementResponse:
-    """Получить одну ачивку по UUID в стандартном конверте."""
+    """Получить неудалённую ачивку текущего проекта по UUID."""
 
     _ = project_id
 
     try:
-        result = await achievement_service.get(request, achievement_id)
+        result = await achievement_service.get(
+            request,
+            achievement_id,
+        )
     except Exception as exc:
         raise_catalog_error(exc)
 
@@ -391,9 +289,8 @@ async def get_achievement(
     )
 
 
-# Создание использует один URL для обоих форматов тела.
-# Полное описание requestBody добавляется в openapi_docs.py,
-# поскольку тело разбирается нашей зависимостью, а не Body.
+# POST сохраняет HTTP 201 и существующее имя проверки доступа.
+# Зависимость проверяет только JSON; файловый сценарий отсутствует.
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
@@ -408,10 +305,24 @@ async def create_achievement(
     project_id: ProjectIdHeader,
     payload: CreatePayload,
 ) -> AchievementResponse:
-    """Создать ачивку из JSON либо multipart с изображением."""
+    """Создать шаблон ачивки из JSON.
+
+    Если изображение уже загружено во внешнее хранилище,
+    его готовая ссылка передаётся в data.image_url.
+
+    Отсутствие изображения не запрещает создание.
+    Загрузка файла и получение ссылки не выполняются.
+    """
 
     _ = project_id
-    result = await write_achievement(request, payload)
+
+    try:
+        result = await achievement_service.create(
+            request,
+            payload,
+        )
+    except Exception as exc:
+        raise_catalog_error(exc)
 
     return AchievementResponse(
         detail=ResponseDetail(
@@ -423,6 +334,8 @@ async def create_achievement(
     )
 
 
+# PATCH сохраняет HTTP 200 и существующее имя проверки доступа.
+# Объединение изменённых и сохранённых данных выполняет сервис.
 @router.patch(
     "/{achievement_id}",
     response_model=AchievementResponse,
@@ -437,14 +350,25 @@ async def update_achievement(
     achievement_id: UUID,
     payload: PatchPayload,
 ) -> AchievementResponse:
-    """Изменить ачивку из JSON либо multipart с новым изображением."""
+    """Частично изменить шаблон ачивки из JSON.
+
+    Новая готовая ссылка передаётся в data.image_url.
+    Если поле не передано, существующая ссылка сохраняется
+    прикладным сервисом вместе с другими непереданными атрибутами.
+
+    Старое или новое изображение в Storage не изменяется.
+    """
 
     _ = project_id
-    result = await write_achievement(
-        request,
-        payload,
-        achievement_id=achievement_id,
-    )
+
+    try:
+        result = await achievement_service.patch(
+            request,
+            achievement_id,
+            payload,
+        )
+    except Exception as exc:
+        raise_catalog_error(exc)
 
     return AchievementResponse(
         detail=ResponseDetail(
@@ -456,6 +380,8 @@ async def update_achievement(
     )
 
 
+# DELETE остаётся логическим удалением шаблона.
+# Он не является отменой выдачи и не удаляет файл изображения.
 @router.delete(
     "/{achievement_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -468,13 +394,22 @@ async def delete_achievement(
     project_id: ProjectIdHeader,
     achievement_id: UUID,
 ) -> Response:
-    """Выполнить логическое удаление без тела ответа."""
+    """Выполнить логическое удаление без тела ответа.
+
+    Изменяется технический статус записи Registry.
+    Существующие факты выдачи и изображения не удаляются.
+    """
 
     _ = project_id
 
     try:
-        await achievement_service.delete(request, achievement_id)
+        await achievement_service.delete(
+            request,
+            achievement_id,
+        )
     except Exception as exc:
         raise_catalog_error(exc)
 
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
