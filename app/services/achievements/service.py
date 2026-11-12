@@ -210,8 +210,10 @@ class AchievementService:
 
         context = self._token_context(request)
 
+        # Не превращаем отсутствующее name в явно переданный null.
+        # exclude_unset сохраняет и явный null, чтобы его отклонить.
         checked_payload = AchievementPatch.model_validate(
-            payload.model_dump(),
+            payload.model_dump(exclude_unset=True),
         )
 
         current = await self.registry_client.get(

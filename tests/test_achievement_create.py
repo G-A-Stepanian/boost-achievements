@@ -177,6 +177,7 @@ class AchievementCreateTests(unittest.TestCase):
                         "/achievements",
                         headers={"Project-ID": str(PROJECT_ID)},
                         json={
+                            "name": "Ачивка",
                             "object_item": "not-a-uuid",
                             "data": {"status": "active"},
                         },
