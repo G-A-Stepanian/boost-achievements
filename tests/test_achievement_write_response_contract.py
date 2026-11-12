@@ -226,6 +226,7 @@ class AchievementWriteResponseContractTests(
             "POST",
             "/achievements",
             {
+                "name": "Ачивка",
                 "object_item": "not-a-uuid",
                 "data": {"status": "active"},
             },

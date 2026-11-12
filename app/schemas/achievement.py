@@ -14,10 +14,31 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
+
+
+# Строгая строка с хотя бы одним непробельным символом.
+# Значение сохраняется без автоматического обрезания пробелов.
+AchievementName = Annotated[
+    str,
+    StringConstraints(strict=True, min_length=1, pattern=r"\S"),
+]
+
+
+def omit_name_default(schema: dict[str, Any]) -> None:
+    """Не предлагать null как значение необязательного name в OpenAPI."""
+
+    schema.pop("default", None)
 
 
 class AchievementStatus(str, Enum):
@@ -123,14 +144,20 @@ class AchievementCreate(BaseModel):
 class AchievementCreateRequest(BaseModel):
     """Публичный запрос создания шаблона ачивки.
 
-    data и вложенный data.status обязательны.
+    name, data и вложенный data.status обязательны.
+    Название должно содержать хотя бы один непробельный символ.
     Другие бизнес-атрибуты сохраняют прежний расширяемый формат.
     """
 
     object_type: str | None = None
     object_item: UUID | None = None
     object_code: str | None = None
-    name: str | None = None
+    name: AchievementName = Field(
+        description=(
+            "Обязательное название ачивки. Пустая строка, null "
+            "и строка только из пробелов запрещены."
+        ),
+    )
 
     data: dict[str, Any] = Field(
         description=(
@@ -166,7 +193,17 @@ class AchievementPatch(BaseModel):
     включая логическое удаление через meta.status.
     """
 
-    name: str | None = None
+    # None служит только внутренним значением отсутствующего поля.
+    # Явный null отклоняется валидатором и не разрешён в OpenAPI.
+    name: AchievementName | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Новое название ачивки. Если поле отсутствует, название "
+            "сохраняется. Пустая строка, null и строка только "
+            "из пробелов запрещены."
+        ),
+        json_schema_extra=omit_name_default,
+    )
     object_type: str | None = None
     object_code: str | None = None
     object_item: UUID | None = None
@@ -182,6 +219,16 @@ class AchievementPatch(BaseModel):
             status_required=False,
         ),
     )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str:
+        """Отклонить явный null, не проверяя отсутствующее поле."""
+
+        if value is None:
+            raise ValueError("Название ачивки не может быть null")
+
+        return value
 
     @field_validator("data")
     @classmethod

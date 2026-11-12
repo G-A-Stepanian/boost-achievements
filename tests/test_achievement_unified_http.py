@@ -394,7 +394,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
                 response = self.client.post(
                     "/achievements",
                     headers=self.headers,
-                    json=payload,
+                    json={"name": "Ачивка", **payload},
                 )
 
                 self.assert_error(response, 400, "BAD_REQUEST")
@@ -412,6 +412,7 @@ class UnifiedAchievementHTTPTests(unittest.TestCase):
                     self.path_for(method),
                     headers=self.headers,
                     json={
+                        "name": "Ачивка",
                         "data": {
                             "status": "inactive",
                         },

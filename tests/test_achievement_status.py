@@ -97,7 +97,9 @@ class AchievementStatusSchemaTests(unittest.TestCase):
         for payload in invalid_payloads:
             with self.subTest(payload=payload):
                 with self.assertRaises(ValidationError):
-                    AchievementCreateRequest.model_validate(payload)
+                    AchievementCreateRequest.model_validate(
+                        {"name": "Ачивка", **payload},
+                    )
 
     def test_invalid_statuses_are_rejected_on_create_and_patch(self):
         """Статус удаления и произвольные значения не принимаются."""
@@ -123,7 +125,10 @@ class AchievementStatusSchemaTests(unittest.TestCase):
                 ):
                     with self.assertRaises(ValidationError):
                         model.model_validate(
-                            {"data": {"status": status}},
+                            {
+                                "name": "Ачивка",
+                                "data": {"status": status},
+                            },
                         )
 
     def test_patch_does_not_require_status(self):
@@ -290,6 +295,7 @@ class AchievementStatusServiceTests(
         """Внутренний model_copy не обходит сервисную проверку."""
 
         payload = AchievementCreateRequest(
+            name="Ачивка",
             data={"status": "active"},
         ).model_copy(
             update={"data": {"status": "inactive"}},
@@ -736,7 +742,7 @@ class AchievementStatusHTTPTests(
                     response = await self.send(
                         "POST",
                         "/achievements",
-                        payload,
+                        {"name": "Ачивка", **payload},
                     )
 
                 self.assertEqual(
