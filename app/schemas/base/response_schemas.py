@@ -19,6 +19,21 @@ class ResponseInfo(BaseModel):
     page: int = None
     page_size: int = None
 
+    next: str | None = Field(
+        default=None,
+        description=(
+            "Ссылка на следующую страницу, если она доступна. "
+            "Формат ссылки определяется конкретным методом API."
+        ),
+    )
+    previous: str | None = Field(
+        default=None,
+        description=(
+            "Ссылка на предыдущую страницу, если она доступна. "
+            "Формат ссылки определяется конкретным методом API."
+        ),
+    )
+
     class Config:
         extra = "allow"
 
