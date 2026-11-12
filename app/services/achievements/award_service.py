@@ -6,6 +6,9 @@
 при допустимом техническом состоянии записи Registry.
 
 Изменение статуса шаблона не удаляет существующие выдачи.
+
+Существующий list сохраняет прежнюю обработку истории.
+Новый list_page используется только для явной пагинации.
 """
 
 from uuid import UUID
@@ -27,6 +30,8 @@ from app.schemas.achievement import AchievementStatus
 from app.schemas.achievement_award import (
     AchievementAwardCreate,
     AchievementAwardList,
+    AchievementAwardPage,
+    AwardPagination,
     to_achievement_award,
 )
 from app.services.corporation.client import (
@@ -175,6 +180,70 @@ class AchievementAwardService:
 
         return AchievementAwardList(
             count=len(awards),
+            results=awards,
+        )
+
+    async def list_page(
+        self,
+        request: Request,
+        *,
+        limit: int,
+        offset: int = 0,
+        achievement_id: UUID | None = None,
+        employee_id: UUID | None = None,
+    ) -> AchievementAwardPage:
+        """Получить явно запрошенную страницу истории.
+
+        Проверки доступа совпадают с существующим list.
+        Проект берётся из проверенного пользовательского контекста.
+
+        Фильтрация и сортировка выполняются в Registry до пагинации.
+        Здесь не отбрасываем записи и не меняем их порядок:
+        это нарушило бы соответствие страницы общему количеству.
+        """
+
+        if not self._access_configured(
+            request,
+            "view_achievement_awards",
+        ):
+            raise ForbiddenException(
+                code="AWARD_PERMISSION_ERROR",
+                message="Просмотр истории выдач не настроен",
+            )
+
+        context = token_info(request)
+
+        if context.user_id is None:
+            raise ForbiddenException(
+                code="AWARD_PERMISSION_ERROR",
+                message="Не найден идентификатор пользователя",
+            )
+
+        pagination = AwardPagination(
+            limit=limit,
+            offset=offset,
+        )
+
+        page = await award_registry_client.list_page(
+            request,
+            project_id=context.project_id,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            achievement_id=achievement_id,
+            employee_id=employee_id,
+        )
+
+        try:
+            awards = [
+                to_achievement_award(result)
+                for result in page.results
+            ]
+        except (ValueError, TypeError, KeyError):
+            raise IncorrectFormatInRegistryException() from None
+
+        return AchievementAwardPage(
+            count=len(awards),
+            total=page.count,
             results=awards,
         )
 
