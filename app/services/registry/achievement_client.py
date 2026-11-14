@@ -1,8 +1,11 @@
 """Клиент Registry для каталога достижений.
 
-Клиент отвечает за HTTP-взаимодействие с Registry и преобразование
-его ответов в схемы Boost. Ошибки формата ответа преобразуются
-в IncorrectFormatInRegistryException.
+Клиент выполняет HTTP-запросы и проверяет ответы Registry.
+
+Для постраничного запроса обязательны count и results.
+Длина страницы не подставляется вместо общего количества.
+
+Одиночные операции сохраняют существующий интерфейс.
 """
 
 from typing import Any
@@ -28,14 +31,18 @@ from app.services.base.utils import Method, Timeout
 
 
 class AchievementRegistryClient:
+    """Выполнять операции каталога через существующий Registry."""
+
     def __init__(self, base_url: str | None = None):
+        """Принять адрес Registry либо использовать настройки."""
+
         self.base_url = (
             base_url or settings.SERVICE_REGISTRY_URL
         ).rstrip("/")
 
     @staticmethod
     def _validate_achievement(data: Any) -> Achievement:
-        """Преобразует ответ Registry в схему одной ачивки."""
+        """Проверить предметную схему одной ачивки."""
 
         try:
             return Achievement.model_validate(data)
@@ -44,11 +51,7 @@ class AchievementRegistryClient:
 
     @staticmethod
     def _validate_achievement_list(data: Any) -> AchievementList:
-        """Преобразует ответ Registry в список ачивок.
-
-        Registry может вернуть как массив объектов, так и стандартный
-        конверт с полями count и results.
-        """
+        """Сохранить разбор прежнего непостраничного результата."""
 
         try:
             if isinstance(data, list):
@@ -64,6 +67,54 @@ class AchievementRegistryClient:
         except ValidationError as exc:
             raise IncorrectFormatInRegistryException from exc
 
+    @staticmethod
+    def _validate_achievement_page(
+        data: Any,
+        *,
+        limit: int,
+        offset: int,
+    ) -> AchievementList:
+        """Проверить обязательные метаданные и полноту страницы.
+
+        Registry count означает total внешнего API.
+
+        Не принимаются:
+        - массив без общего количества;
+        - отсутствующие count или results;
+        - строковый, дробный, отрицательный или логический count;
+        - неполная либо избыточная страница.
+
+        При выходе за конец выборки ожидается пустой results
+        с сохранением фактического общего количества.
+        """
+
+        try:
+            if not isinstance(data, dict):
+                raise ValueError("Ожидался конверт страницы Registry")
+
+            total = data["count"]
+            rows = data["results"]
+
+            if type(total) is not int or total < 0:
+                raise ValueError("Некорректное общее количество")
+
+            if not isinstance(rows, list):
+                raise ValueError("Некорректный массив результатов")
+
+            expected_count = min(
+                limit,
+                max(total - offset, 0),
+            )
+
+            if len(rows) != expected_count:
+                raise ValueError(
+                    "Registry вернул неполную или лишнюю страницу",
+                )
+
+            return AchievementList.model_validate(data)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise IncorrectFormatInRegistryException() from exc
+
     async def list(
         self,
         request: Request,
@@ -78,6 +129,13 @@ class AchievementRegistryClient:
         object_type: str | None = None,
         object_code: str | None = None,
     ) -> AchievementList:
+        """Получить каталог с фильтрами и внутренней пагинацией.
+
+        Сортировка не переопределяется: передаётся существующее
+        значение ordering. Локальная нарезка и сортировка страницы
+        после ответа Registry не выполняются.
+        """
+
         params: dict[str, Any] = {
             "project_id": str(project_id),
             "meta_status": "active",
@@ -106,6 +164,13 @@ class AchievementRegistryClient:
             timeout=Timeout.MEDIUM,
         )
 
+        if limit is not None:
+            return self._validate_achievement_page(
+                data,
+                limit=limit,
+                offset=0 if offset is None else offset,
+            )
+
         return self._validate_achievement_list(data)
 
     async def get(
@@ -113,6 +178,8 @@ class AchievementRegistryClient:
         request: Request,
         achievement_id: UUID,
     ) -> Achievement:
+        """Получить одну запись через существующий метод Registry."""
+
         data = await interact_with_registry(
             request=request,
             method=Method.GET,
@@ -130,6 +197,8 @@ class AchievementRegistryClient:
         request: Request,
         payload: AchievementCreate,
     ) -> Achievement:
+        """Создать запись без изменения состава передаваемых данных."""
+
         data = await interact_with_registry(
             request=request,
             method=Method.POST,
@@ -148,6 +217,8 @@ class AchievementRegistryClient:
         achievement_id: UUID,
         payload: AchievementPatch,
     ) -> Achievement:
+        """Передать подготовленное сервисом частичное изменение."""
+
         data = await interact_with_registry(
             request=request,
             method=Method.PATCH,
