@@ -845,40 +845,105 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assert_no_registry()
 
     def test_openapi_describes_optional_parameters_and_links(self):
-        document = self.app.openapi()
-        operation = document["paths"]["/achievement-awards"]["get"]
-        params = {
-            item["name"]: item
-            for item in operation["parameters"]
-            if item["in"] == "query"
+        """Проверить структуру пагинации без зависимости от пояснений."""
+
+        schema = self.app.openapi()
+        operation = schema["paths"]["/achievement-awards"]["get"]
+
+        self.assertEqual(operation.get("summary", ""), "")
+        self.assertEqual(operation.get("description", ""), "")
+
+        parameters = {
+            parameter["name"]: parameter
+            for parameter in operation["parameters"]
+            if parameter["in"] == "query"
         }
+
+        self.assertEqual(
+            set(parameters),
+            {"achievement_id", "employee_id", "limit", "offset"},
+        )
+
         for name, minimum in (("limit", 1), ("offset", 0)):
-            self.assertFalse(
-                params[name].get("required", False),
-            )
-            schema = params[name]["schema"]
-            variants = schema.get("anyOf", [schema])
-            integer_schema = next(
-                item
-                for item in variants
-                if item.get("type") == "integer"
-            )
-            self.assertEqual(
-                integer_schema["minimum"],
-                minimum,
-            )
-        fields = document["components"]["schemas"][
-            "ResponseInfo"
-        ]["properties"]
-        self.assertIn("next", fields)
-        self.assertIn("previous", fields)
+            with self.subTest(parameter=name):
+                parameter = parameters[name]
+                self.assertIs(parameter.get("required", False), False)
+                parameter_schema = parameter["schema"]
+                self.assertIsNone(parameter_schema.get("default"))
+
+                variants = parameter_schema.get("anyOf", [parameter_schema])
+                integer_variants = [
+                    item
+                    for item in variants
+                    if item.get("type") == "integer"
+                ]
+
+                self.assertEqual(len(integer_variants), 1)
+                self.assertEqual(integer_variants[0]["minimum"], minimum)
+                self.assertTrue(
+                    any(item.get("type") == "null" for item in variants)
+                )
+
+        for name in ("achievement_id", "employee_id"):
+            with self.subTest(filter=name):
+                parameter = parameters[name]
+                self.assertIs(parameter.get("required", False), False)
+                variants = parameter["schema"].get(
+                    "anyOf",
+                    [parameter["schema"]],
+                )
+                self.assertTrue(
+                    any(
+                        item.get("type") == "string"
+                        and item.get("format") == "uuid"
+                        for item in variants
+                    )
+                )
+
+        response_schema = operation["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]
+
+        self.assertEqual(
+            response_schema,
+            {"$ref": "#/components/schemas/AchievementAwardsResponse"},
+        )
+
+        models = schema["components"]["schemas"]
+        envelope = models["AchievementAwardsResponse"]
+        self.assertEqual(
+            set(envelope["properties"]),
+            {"detail", "data", "info"},
+        )
+        self.assertTrue(
+            {"detail", "data", "info"}.issubset(envelope["required"])
+        )
+        self.assertEqual(envelope["properties"]["data"]["type"], "array")
+        self.assertEqual(
+            envelope["properties"]["data"]["items"],
+            {"$ref": "#/components/schemas/AchievementAward"},
+        )
+        self.assertEqual(
+            envelope["properties"]["info"],
+            {"$ref": "#/components/schemas/ResponseInfo"},
+        )
+
+        info = models["ResponseInfo"]["properties"]
+
+        for name in ("count", "total"):
+            self.assertEqual(info[name]["type"], "integer")
+
+        for name in ("next", "previous"):
+            with self.subTest(link=name):
+                self.assertEqual(
+                    {item["type"] for item in info[name]["anyOf"]},
+                    {"string", "null"},
+                )
+                self.assertIsNone(info[name].get("default"))
+
         self.assertIn(
             {"BearerAuth": []},
-            operation["security"],
-        )
-        self.assertIn(
-            "Без limit и offset",
-            operation["description"],
+            operation.get("security", []),
         )
 
 

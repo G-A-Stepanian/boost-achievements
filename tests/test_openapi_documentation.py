@@ -69,6 +69,65 @@ HTTP_METHODS = {
 }
 
 
+def _contract_structure(value, *, names=False):
+    """Убрать только аннотации документации для сравнения контрактов.
+
+    Реализация независима от генератора приложения.
+    Бизнес-примеры, значения по умолчанию и ограничения сохраняются.
+    """
+
+    if isinstance(value, list):
+        return [_contract_structure(item) for item in value]
+
+    if not isinstance(value, dict):
+        return deepcopy(value)
+
+    named_sections = {
+        "$defs",
+        "definitions",
+        "schemas",
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "paths",
+        "webhooks",
+        "responses",
+        "parameters",
+        "headers",
+        "requestBodies",
+        "securitySchemes",
+        "callbacks",
+        "links",
+        "content",
+        "encoding",
+    }
+    payload_sections = {
+        "example",
+        "examples",
+        "default",
+        "enum",
+        "const",
+        "mapping",
+    }
+    annotations = {"description", "summary", "$comment"}
+    result = {}
+
+    for key, item in value.items():
+        if names:
+            result[key] = _contract_structure(item)
+        elif key in annotations:
+            continue
+        elif key in payload_sections or key.startswith("x-"):
+            result[key] = deepcopy(item)
+        else:
+            result[key] = _contract_structure(
+                item,
+                names=key in named_sections,
+            )
+
+    return result
+
+
 class OpenApiDocumentationTests(unittest.TestCase):
     """Проверить документацию без ослабления остальных контрактов."""
 
@@ -123,14 +182,14 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 definitions = expected_model.pop("$defs", {})
 
                 self.assertEqual(
-                    actual_model,
-                    expected_model,
+                    _contract_structure(actual_model),
+                    _contract_structure(expected_model),
                 )
 
                 for name, definition in definitions.items():
                     self.assertEqual(
-                        schemas[name],
-                        definition,
+                        _contract_structure(schemas[name]),
+                        _contract_structure(definition),
                     )
 
                 # Операции принимают сам объект ачивки.
@@ -268,9 +327,12 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 ).values():
                     property_schema.pop("description", None)
 
+        original["paths"].pop("/health", None)
+        original["components"]["schemas"].pop("Health", None)
+
         self.assertEqual(
-            original,
-            documented,
+            _contract_structure(original),
+            _contract_structure(documented),
         )
 
     def test_write_operations_accept_only_json(self):
@@ -336,22 +398,60 @@ class OpenApiDocumentationTests(unittest.TestCase):
                 )
 
     def test_health_does_not_require_authorization_or_project(self):
-        """Служебная проверка доступности остаётся открытой."""
+        """Служебный маршрут работает без пользовательских заголовков."""
+
+        registered_paths = {
+            getattr(route, "path", None)
+            for route in app.routes
+        }
+        self.assertIn("/health", registered_paths)
+
+        async def get_health():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                return await client.get("/health")
+
+        response = asyncio.run(get_health())
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "ok")
+        self.assertIn("service", response.json())
+        self.assertIn("version", response.json())
+
+
+    def test_health_is_absent_from_public_openapi(self):
+        """Скрыть служебную операцию и её отдельную модель."""
 
         schema = app.openapi()
-        operation = schema["paths"]["/health"]["get"]
 
-        self.assertFalse(schema.get("security"))
-        self.assertFalse(operation.get("security"))
+        self.assertNotIn("/health", schema["paths"])
+        self.assertNotIn("Health", schema["components"]["schemas"])
 
-        headers = [
-            parameter
-            for parameter in operation.get("parameters", [])
-            if parameter.get("in") == "header"
-            and parameter.get("name", "").lower() == "project-id"
-        ]
+        def check_references(value):
+            if isinstance(value, list):
+                for item in value:
+                    check_references(item)
+            elif isinstance(value, dict):
+                reference = value.get("$ref")
 
-        self.assertEqual(headers, [])
+                if (
+                    isinstance(reference, str)
+                    and reference.startswith("#/")
+                ):
+                    target = schema
+
+                    for token in reference[2:].split("/"):
+                        token = token.replace("~1", "/").replace("~0", "~")
+                        self.assertIn(token, target, reference)
+                        target = target[token]
+
+                for key, item in value.items():
+                    if key not in {"example", "examples", "default", "const"}:
+                        check_references(item)
+
+        check_references(schema)
 
     def test_info_hidden_from_swagger_but_route_still_available(self):
         """Скрытие /info из документации не удаляет обработчик."""
@@ -359,7 +459,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
         schema = app.openapi()
 
         self.assertNotIn("/info", schema["paths"])
-        self.assertIn("/health", schema["paths"])
+        self.assertNotIn("/health", schema["paths"])
 
         async def get_info():
             """Вызвать служебный маршрут через ASGI без lifespan.
@@ -378,28 +478,28 @@ class OpenApiDocumentationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("service", response.json())
 
-    def test_examples_and_descriptions_are_visible(self):
-        """Проверить название операции и пример бизнес-данных."""
+    def test_examples_remain_visible_without_operation_comments(self):
+        """Сохранить бизнес-примеры при очистке пояснений операций."""
 
         schema = app.openapi()
 
-        self.assertEqual(
-            schema["paths"]["/achievements"]["post"]["summary"],
-            "Создать ачивку",
-        )
+        for method, path in PROTECTED_OPERATIONS:
+            with self.subTest(method=method, path=path):
+                operation = schema["paths"][path][method]
+                self.assertEqual(operation.get("summary", ""), "")
+                self.assertEqual(operation.get("description", ""), "")
 
         create_schema = schema["components"]["schemas"][
             "AchievementCreateRequest"
         ]
 
-        self.assertIn(
-            "data",
-            create_schema["properties"],
+        self.assertIn("data", create_schema["properties"])
+        self.assertIn("description", create_schema["example"]["data"])
+        self.assertEqual(
+            create_schema["example"]["data"]["description"],
+            "За выполнение первого задания",
         )
-        self.assertIn(
-            "description",
-            create_schema["example"]["data"],
-        )
+        AchievementCreateRequest.model_validate(create_schema["example"])
 
     def test_image_operations_are_absent_from_openapi(self):
         """Старые файловые пути и модели не публикуются."""
@@ -471,10 +571,7 @@ class OpenApiDocumentationTests(unittest.TestCase):
             with self.subTest(method=method, path=path):
                 operation = schema["paths"][path][method]
 
-                self.assertIn(
-                    "data.image_url",
-                    operation.get("description", ""),
-                )
+                self.assertEqual(operation.get("description", ""), "")
 
                 json_body = operation["requestBody"]["content"][
                     "application/json"
