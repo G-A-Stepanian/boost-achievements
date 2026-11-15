@@ -253,7 +253,11 @@ def setup_openapi_docs(app: FastAPI) -> None:
         schema = get_openapi(
             title=app.title,
             version=app.version,
-            routes=app.routes,
+            routes=[
+                route
+                for route in app.routes
+                if getattr(route, "path", None) != "/health"
+            ],
         )
 
         components = schema.setdefault("components", {})
@@ -327,7 +331,73 @@ def setup_openapi_docs(app: FastAPI) -> None:
                 EXAMPLES["AchievementAwardCreate"],
             )
 
+        _clean_swagger_descriptions(schema)
+
         app.openapi_schema = schema
         return schema
 
     app.openapi = custom_openapi
+
+
+def _clean_swagger_descriptions(
+    value: object,
+    *,
+    named_mapping: bool = False,
+) -> None:
+    mapping_keys = {
+        "$defs",
+        "definitions",
+        "schemas",
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "paths",
+        "webhooks",
+        "responses",
+        "parameters",
+        "headers",
+        "requestBodies",
+        "securitySchemes",
+        "callbacks",
+        "links",
+        "content",
+        "encoding",
+    }
+
+    opaque_keys = {
+        "example",
+        "examples",
+        "default",
+        "enum",
+        "const",
+        "mapping",
+    }
+
+    if isinstance(value, list):
+        for item in value:
+            _clean_swagger_descriptions(item)
+        return
+
+    if not isinstance(value, dict):
+        return
+
+    for key in list(value):
+        if not named_mapping and key in {"description", "summary"}:
+            value[key] = ""
+            continue
+
+        if not named_mapping and key == "$comment":
+            value.pop(key)
+            continue
+
+        if not named_mapping and (
+            key in opaque_keys or key.startswith("x-")
+        ):
+            continue
+
+        _clean_swagger_descriptions(
+            value[key],
+            named_mapping=(
+                not named_mapping and key in mapping_keys
+            ),
+        )
