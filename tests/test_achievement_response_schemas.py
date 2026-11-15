@@ -1,9 +1,10 @@
 """Проверки стандартных конвертов ответов API ачивок.
 
-Тесты проверяют только схемы ответов.
+Списковые ответы используют PaginationResponseInfo.
+Одиночные ответы сохраняют ResponseInfo.
 
-Они не обращаются к Registry, не запускают lifespan приложения
-и не изменяют действующие HTTP-маршруты.
+Проверяются только модели: Registry, HTTP и lifespan
+приложения не запускаются.
 """
 
 import unittest
@@ -21,16 +22,25 @@ from app.schemas.achievement_response_schemas import (
     AchievementsResponse,
 )
 from app.schemas.base.response_schemas import (
+    PaginationResponseInfo,
     ResponseDetail,
     ResponseInfo,
     SuccessfulResponse,
 )
 
 
+COLLECTION_SCHEMAS = (
+    AchievementsResponse,
+    AchievementAwardsResponse,
+)
+
+
 class AchievementResponseSchemaTests(unittest.TestCase):
-    """Проверяет форму data и сохранение предметных данных."""
+    """Проверить конверт, типы метаданных и предметные данные."""
 
     def setUp(self):
+        """Подготовить независимые предметные объекты."""
+
         self.achievement = Achievement(
             id=uuid4(),
             project_id=uuid4(),
@@ -47,7 +57,6 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 "image_url": "https://storage.invalid/icon.png",
             },
         )
-
         self.award = AchievementAward(
             id=uuid4(),
             achievement_id=self.achievement.id,
@@ -57,7 +66,6 @@ class AchievementResponseSchemaTests(unittest.TestCase):
             reason="За выполнение первого задания",
             status="active",
         )
-
         self.schema_cases = (
             (AchievementResponse, self.achievement),
             (AchievementsResponse, self.achievement),
@@ -65,8 +73,22 @@ class AchievementResponseSchemaTests(unittest.TestCase):
             (AchievementAwardsResponse, self.award),
         )
 
+    @staticmethod
+    def make_info(schema, count):
+        """Выбрать корректную схему info для вида операции."""
+
+        if schema in COLLECTION_SCHEMAS:
+            return PaginationResponseInfo(
+                count=count,
+                total=count,
+                page=1,
+                page_size=50,
+            )
+
+        return ResponseInfo(count=count)
+
     def make_response(self, schema, items):
-        """Создаёт ответ через существующие базовые схемы."""
+        """Создать ответ с корректными для него метаданными."""
 
         return schema(
             detail=ResponseDetail(
@@ -74,31 +96,28 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 message="Операция выполнена",
             ),
             data=items,
-            info=ResponseInfo(count=len(items)),
+            info=self.make_info(schema, len(items)),
         )
 
     def test_responses_reuse_existing_base_envelope(self):
-        """Новые схемы не создают альтернативный базовый конверт."""
+        """Сохранить базовый конверт с уточнением info у списков."""
 
         for schema, item in self.schema_cases:
             with self.subTest(schema=schema.__name__):
                 response = self.make_response(schema, [item])
 
-                self.assertIsInstance(
-                    response,
-                    SuccessfulResponse,
+                self.assertIsInstance(response, SuccessfulResponse)
+                self.assertIsInstance(response.detail, ResponseDetail)
+
+                expected_info = (
+                    PaginationResponseInfo
+                    if schema in COLLECTION_SCHEMAS
+                    else ResponseInfo
                 )
-                self.assertIsInstance(
-                    response.detail,
-                    ResponseDetail,
-                )
-                self.assertIsInstance(
-                    response.info,
-                    ResponseInfo,
-                )
+                self.assertIsInstance(response.info, expected_info)
 
     def test_single_result_is_serialized_inside_list(self):
-        """JSON содержит список даже при одном результате."""
+        """Сериализовать даже единственный результат внутри массива."""
 
         for schema, item in self.schema_cases:
             with self.subTest(schema=schema.__name__):
@@ -125,59 +144,57 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                         "message": "Операция выполнена",
                     },
                 )
-                self.assertTrue(
-                    payload["info"]["api_version"],
-                )
-                self.assertEqual(
-                    payload["info"]["count"],
-                    1,
-                )
+                self.assertTrue(payload["info"]["api_version"])
+                self.assertEqual(payload["info"]["count"], 1)
 
     def test_object_instead_of_data_list_is_rejected(self):
-        """Предметный объект нельзя передать вместо списка."""
+        """Отклонить предметный объект вместо массива именно по data."""
 
         for schema, item in self.schema_cases:
             with self.subTest(schema=schema.__name__):
-                with self.assertRaises(ValidationError):
+                with self.assertRaises(ValidationError) as raised:
                     schema(
                         detail=ResponseDetail(
                             code="OK",
                             message="Операция выполнена",
                         ),
                         data=item.model_dump(mode="json"),
-                        info=ResponseInfo(),
+                        info=self.make_info(schema, 1),
                     )
+
+                locations = [
+                    error["loc"]
+                    for error in raised.exception.errors()
+                ]
+                self.assertIn(("data",), locations)
 
     def test_data_is_required_and_cannot_be_null(self):
-        """Успешный предметный ответ обязан содержать список data."""
+        """Проверить отсутствие и null при корректном info."""
 
         for schema, _ in self.schema_cases:
-            with self.subTest(
-                schema=schema.__name__,
-                case="missing",
-            ):
-                with self.assertRaises(ValidationError):
-                    schema(
-                        detail=ResponseDetail(
+            for case in ("missing", "null"):
+                with self.subTest(
+                    schema=schema.__name__,
+                    case=case,
+                ):
+                    arguments = {
+                        "detail": ResponseDetail(
                             code="OK",
                             message="Операция выполнена",
                         ),
-                        info=ResponseInfo(),
-                    )
+                        "info": self.make_info(schema, 0),
+                    }
+                    if case == "null":
+                        arguments["data"] = None
 
-            with self.subTest(
-                schema=schema.__name__,
-                case="null",
-            ):
-                with self.assertRaises(ValidationError):
-                    schema(
-                        detail=ResponseDetail(
-                            code="OK",
-                            message="Операция выполнена",
-                        ),
-                        data=None,
-                        info=ResponseInfo(),
-                    )
+                    with self.assertRaises(ValidationError) as raised:
+                        schema(**arguments)
+
+                    locations = [
+                        error["loc"]
+                        for error in raised.exception.errors()
+                    ]
+                    self.assertIn(("data",), locations)
 
     def test_single_item_responses_require_exactly_one_item(self):
         """Одиночные ответы не принимают ноль или несколько объектов."""
@@ -197,7 +214,7 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                         self.make_response(schema, items)
 
     def test_collection_responses_allow_empty_and_multiple_items(self):
-        """Схема коллекции допускает разное количество результатов."""
+        """Списковые схемы допускают пустую и непустую страницу."""
 
         cases = (
             (AchievementsResponse, self.achievement),
@@ -212,23 +229,19 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 ):
                     response = self.make_response(schema, items)
 
-                    self.assertEqual(
-                        len(response.data),
-                        len(items),
-                    )
-                    self.assertEqual(
-                        response.info.count,
-                        len(items),
-                    )
+                    self.assertEqual(len(response.data), len(items))
+                    self.assertEqual(response.info.count, len(items))
+                    self.assertEqual(response.info.total, len(items))
+                    self.assertEqual(response.info.page, 1)
+                    self.assertEqual(response.info.page_size, 50)
 
     def test_achievement_fields_are_preserved(self):
-        """Упаковка не теряет data, meta и дополнительные атрибуты."""
+        """Сохранить вложенные data, meta и дополнительные атрибуты."""
 
         response = self.make_response(
             AchievementResponse,
             [self.achievement],
         )
-
         payload = response.model_dump(
             mode="json",
             exclude_none=True,
@@ -242,23 +255,19 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 exclude_none=True,
             ),
         )
-        self.assertEqual(
-            item["meta"]["custom_marker"],
-            "keep",
-        )
+        self.assertEqual(item["meta"]["custom_marker"], "keep")
         self.assertEqual(
             item["data"]["image_url"],
             "https://storage.invalid/icon.png",
         )
 
     def test_award_fields_are_preserved(self):
-        """Идентичность администратора и получателя не меняется."""
+        """Не изменять идентичность администратора и получателя."""
 
         response = self.make_response(
             AchievementAwardResponse,
             [self.award],
         )
-
         payload = response.model_dump(
             mode="json",
             exclude_none=True,
@@ -282,7 +291,7 @@ class AchievementResponseSchemaTests(unittest.TestCase):
         )
 
     def test_collection_metadata_is_outside_data(self):
-        """В data нет вложенного конверта count/results."""
+        """Разместить количество и страницу в info, а не внутри data."""
 
         response = AchievementsResponse(
             detail=ResponseDetail(
@@ -290,12 +299,13 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 message="Каталог ачивок получен",
             ),
             data=[self.achievement],
-            info=ResponseInfo(
+            info=PaginationResponseInfo(
                 count=1,
                 total=25,
+                page=25,
+                page_size=1,
             ),
         )
-
         payload = response.model_dump(
             mode="json",
             exclude_none=True,
@@ -303,15 +313,19 @@ class AchievementResponseSchemaTests(unittest.TestCase):
 
         self.assertEqual(payload["info"]["count"], 1)
         self.assertEqual(payload["info"]["total"], 25)
+        self.assertEqual(payload["info"]["page"], 25)
+        self.assertEqual(payload["info"]["page_size"], 1)
         self.assertEqual(
             payload["data"][0]["id"],
             str(self.achievement.id),
         )
         self.assertNotIn("count", payload)
         self.assertNotIn("results", payload)
+        self.assertNotIn("next", payload["info"])
+        self.assertNotIn("previous", payload["info"])
 
     def test_json_schema_describes_typed_data_array(self):
-        """Будущая OpenAPI-схема содержит массив предметных объектов."""
+        """Описать типизированный массив и целевую схему info."""
 
         expected_items = (
             (AchievementResponse, "Achievement"),
@@ -326,14 +340,32 @@ class AchievementResponseSchemaTests(unittest.TestCase):
                 data_schema = document["properties"]["data"]
 
                 self.assertIn("data", document["required"])
-                self.assertEqual(
-                    data_schema["type"],
-                    "array",
-                )
+                self.assertEqual(data_schema["type"], "array")
                 self.assertEqual(
                     data_schema["items"]["$ref"],
                     f"#/$defs/{item_name}",
                 )
+
+                if schema in COLLECTION_SCHEMAS:
+                    self.assertEqual(
+                        document["properties"]["info"]["$ref"],
+                        "#/$defs/PaginationResponseInfo",
+                    )
+                    info = document["$defs"]["PaginationResponseInfo"]
+                    self.assertEqual(
+                        set(info["properties"]),
+                        {
+                            "api_version",
+                            "count",
+                            "total",
+                            "page",
+                            "page_size",
+                        },
+                    )
+                    self.assertEqual(
+                        set(info["required"]),
+                        {"count", "total", "page", "page_size"},
+                    )
 
 
 if __name__ == "__main__":

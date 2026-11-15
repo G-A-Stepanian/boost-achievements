@@ -1,24 +1,18 @@
 """HTTP API выдачи ачивок и чтения истории.
 
-Поддерживаются только:
-- GET /achievement-awards;
-- POST /achievement-awards.
+GET всегда получает одну страницу истории через list_page.
+Публичные параметры пагинации: page и per_page.
+
+POST, проверки прав, журналирование, Project-ID
+и предметная модель факта выдачи сохраняются.
 
 Отмена выдачи не предоставляется.
-
-Без параметров страницы история обрабатывается по прежнему сценарию.
-Явный limit включает новый постраничный режим.
-
-Роутер сохраняет проверки прав, журналирование,
-обязательный Project-ID и стандартный конверт ответа.
 """
 
 from typing import Annotated
-from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, status
-from fastapi.exceptions import RequestValidationError
+from fastapi import APIRouter, Depends, Request, status
 
 from app.dependencies.project_id import get_project_id
 from app.exceptions.service_exceptions import (
@@ -29,15 +23,14 @@ from app.exceptions.service_exceptions import (
 from app.libs.auth import validate_permissions
 from app.libs.exceptions import raise_from_code
 from app.libs.nestorlog import nlog
-from app.schemas.achievement_award import (
-    AchievementAwardCreate,
-    AwardPagination,
-)
+from app.schemas.achievement_award import AchievementAwardCreate
 from app.schemas.achievement_response_schemas import (
     AchievementAwardResponse,
     AchievementAwardsResponse,
 )
+from app.schemas.base.pagination_schemas import PaginationQuery
 from app.schemas.base.response_schemas import (
+    PaginationResponseInfo,
     ResponseDetail,
     ResponseInfo,
 )
@@ -46,8 +39,6 @@ from app.services.achievements.award_service import (
 )
 
 
-# Заголовок проверяется общим dependency.
-# Его имя сохраняется для существующего журналирования.
 ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
 
 router = APIRouter(
@@ -56,92 +47,7 @@ router = APIRouter(
 )
 
 
-async def get_award_pagination(
-    limit: int | None = Query(
-        default=None,
-        ge=1,
-        description=(
-            "Размер страницы истории. Если параметр отсутствует "
-            "вместе с offset, сохраняется прежний режим без пагинации."
-        ),
-    ),
-    offset: int | None = Query(
-        default=None,
-        ge=0,
-        description=(
-            "Смещение от начала отфильтрованной истории. "
-            "Допускается только вместе с limit. "
-            "При наличии limit по умолчанию равно 0."
-        ),
-    ),
-) -> AwardPagination | None:
-    """Различить прежний режим и явно запрошенную страницу.
-
-    Не задаём размер страницы по умолчанию:
-    это изменило бы текущие запросы frontend без limit.
-
-    Некорректные значения отдельных параметров проверяет FastAPI.
-    Здесь дополнительно проверяем зависимость offset от limit.
-    """
-
-    if limit is None:
-        if offset is not None:
-            raise RequestValidationError(
-                [
-                    {
-                        "type": "missing",
-                        "loc": ("query", "limit"),
-                        "msg": "Для offset необходимо передать limit",
-                        "input": None,
-                    },
-                ],
-            )
-
-        return None
-
-    return AwardPagination(
-        limit=limit,
-        offset=0 if offset is None else offset,
-    )
-
-
-AwardPaginationQuery = Annotated[
-    AwardPagination | None,
-    Depends(get_award_pagination),
-]
-
-
-def build_award_page_link(
-    *,
-    limit: int,
-    offset: int,
-    achievement_id: UUID | None,
-    employee_id: UUID | None,
-) -> str:
-    """Сформировать относительную ссылку на тот же endpoint.
-
-    Ссылка содержит только строку запроса и разрешается
-    относительно URL текущего запроса API.
-
-    Это сохраняет внешний путь при проксировании и не раскрывает
-    внутренний адрес Registry. В ссылку включаются только
-    поддерживаемые и уже проверенные параметры.
-    """
-
-    params = {
-        "limit": str(limit),
-        "offset": str(offset),
-    }
-
-    if achievement_id is not None:
-        params["achievement_id"] = str(achievement_id)
-
-    if employee_id is not None:
-        params["employee_id"] = str(employee_id)
-
-    return f"?{urlencode(params)}"
-
-
+# Сохраняется отдельное разрешение просмотра истории.
 @router.get(
     "",
     response_model=AchievementAwardsResponse,
@@ -152,71 +58,32 @@ def build_award_page_link(
 async def get_achievement_awards(
     request: Request,
     project_id: ProjectIdHeader,
+    pagination: PaginationQuery,
     achievement_id: UUID | None = None,
     employee_id: UUID | None = None,
-    pagination: AwardPaginationQuery = None,
 ) -> AchievementAwardsResponse:
-    """Получить историю в прежнем либо постраничном режиме.
+    """Получить страницу истории с существующими фильтрами.
 
-    employee_id содержит ID профиля получателя в Sigma.
-    При передаче обоих фильтров применяются оба ограничения.
+    employee_id содержит UUID профиля получателя в Sigma.
+    Оба фильтра передаются Registry до выбора страницы.
 
-    Без limit и offset сохраняются прежний метод сервиса
-    и прежний состав info: версия API и count.
+    Без параметров запрашивается первая страница по 50 записей.
+    Непостраничный метод list из HTTP-обработчика не вызывается.
 
-    При явном limit дополнительно возвращаются total
-    и доступные ссылки next/previous. Поля со значением None
-    не включаются в JSON, как и в остальных ответах этого роутера.
+    Порядок истории сохраняется в существующем Registry-клиенте:
+    created_date по убыванию, затем id по убыванию.
     """
 
+    _ = project_id
+
     try:
-        if pagination is None:
-            result = await achievement_award_service.list(
-                request,
-                achievement_id=achievement_id,
-                employee_id=employee_id,
-            )
-
-            info = ResponseInfo(
-                count=len(result.results),
-            )
-        else:
-            result = await achievement_award_service.list_page(
-                request,
-                limit=pagination.limit,
-                offset=pagination.offset,
-                achievement_id=achievement_id,
-                employee_id=employee_id,
-            )
-
-            next_link = None
-            previous_link = None
-
-            if pagination.offset + pagination.limit < result.total:
-                next_link = build_award_page_link(
-                    limit=pagination.limit,
-                    offset=pagination.offset + pagination.limit,
-                    achievement_id=achievement_id,
-                    employee_id=employee_id,
-                )
-
-            if pagination.offset > 0:
-                previous_link = build_award_page_link(
-                    limit=pagination.limit,
-                    offset=max(
-                        pagination.offset - pagination.limit,
-                        0,
-                    ),
-                    achievement_id=achievement_id,
-                    employee_id=employee_id,
-                )
-
-            info = ResponseInfo(
-                count=len(result.results),
-                total=result.total,
-                next=next_link,
-                previous=previous_link,
-            )
+        result = await achievement_award_service.list_page(
+            request,
+            limit=pagination.limit,
+            offset=pagination.offset,
+            achievement_id=achievement_id,
+            employee_id=employee_id,
+        )
     except Exception as exc:
         raise_from_code(
             exc,
@@ -231,10 +98,16 @@ async def get_achievement_awards(
             message="История выдач ачивок получена",
         ),
         data=result.results,
-        info=info,
+        info=PaginationResponseInfo(
+            count=len(result.results),
+            total=result.total,
+            page=pagination.page,
+            page_size=pagination.per_page,
+        ),
     )
 
 
+# Сохраняется существующее разрешение выдачи ачивки.
 @router.post(
     "",
     response_model=AchievementAwardResponse,
@@ -251,8 +124,10 @@ async def issue_achievement_award(
     """Создать факт выдачи и вернуть его внутри массива data.
 
     Проект, пользователь и организация определяются сервисом
-    из проверенного контекста, а не из произвольных полей запроса.
+    из проверенного контекста, а не из тела запроса.
     """
+
+    _ = project_id
 
     try:
         result = await achievement_award_service.create(

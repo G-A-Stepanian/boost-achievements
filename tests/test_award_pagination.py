@@ -1,11 +1,16 @@
-"""Проверки опциональной пагинации истории выдач.
+"""Проверки пагинации истории выдач.
 
-Существующий режим без limit/offset проверяется отдельно от нового.
-HTTP-тесты используют настоящий роутер, сервис и тестовый JWT.
-Подменяются только обращения клиента истории к Registry.
+Проверки Registry-клиента сохраняют внутренние limit/offset:
+это транспортные параметры Registry, а не публичный API BOOST.
 
+HTTP-проверки используют публичные page/per_page.
+Без параметров запрашивается первая страница по 50 записей.
+
+Используются настоящий роутер, сервис и тестовый JWT.
+В HTTP-проверках подменяются методы Registry-клиента.
 Production-приложение и его lifespan не запускаются.
-Ключи создаются в памяти, рабочий .env не изменяется.
+
+Ключи создаются в памяти. Рабочий .env не изменяется.
 """
 
 import importlib
@@ -14,7 +19,6 @@ import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
-from urllib.parse import parse_qs, urljoin
 from uuid import UUID, uuid4
 
 import httpx
@@ -35,13 +39,18 @@ from app.libs.nestorlog.context import clear_context
 from app.libs.session_context import SessionContextMiddleware
 from app.openapi_docs import setup_openapi_docs
 from app.schemas.achievement import Achievement, AchievementList
-from app.schemas.achievement_award import RegistryAwardPage, RegistryAwardResult
+from app.schemas.achievement_award import (
+    RegistryAwardPage,
+    RegistryAwardResult,
+)
 from app.services.base.utils import Method
 from app.services.registry.award_client import AwardRegistryClient
 
 
 award_router = importlib.import_module("app.routers.achievement_awards")
-award_service = importlib.import_module("app.services.achievements.award_service")
+award_service = importlib.import_module(
+    "app.services.achievements.award_service",
+)
 catalog_router = importlib.import_module("app.routers.achievements")
 
 HISTORY_PERMISSION = "view_achievement_awards"
@@ -56,9 +65,10 @@ def make_registry_row(
     *,
     award_id=None,
 ):
-    """Создать независимую запись Registry для теста."""
+    """Создать независимую запись выдачи в формате Registry."""
 
     identifier = uuid4() if award_id is None else award_id
+
     return {
         "id": str(identifier),
         "project_id": str(project_id),
@@ -76,14 +86,17 @@ def make_registry_row(
 
 
 class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
-    """Проверить запрос Registry и строгий разбор новой страницы."""
+    """Проверить внутренний запрос Registry и строгий разбор страницы."""
 
     def setUp(self):
+        """Подготовить клиента и подменить только сетевой вызов."""
+
         self.project_id = uuid4()
         self.achievement_id = uuid4()
         self.employee_id = uuid4()
         self.user_id = uuid4()
         self.when = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
         self.rows = [
             make_registry_row(
                 self.project_id,
@@ -94,8 +107,10 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
             )
             for index in range(2)
         ]
+
         self.client = AwardRegistryClient("https://registry.test/api")
         self.request = object()
+
         operation = patch(
             "app.services.registry.award_client.interact_with_registry",
             new_callable=AsyncMock,
@@ -104,9 +119,10 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(operation.stop)
 
     async def fetch_page(self, payload, *, limit=2, offset=0):
-        """Передать клиенту заданный ответ без сетевого запроса."""
+        """Передать клиенту ответ Registry без сетевого соединения."""
 
         self.interact.return_value = payload
+
         return await self.client.list_page(
             self.request,
             project_id=self.project_id,
@@ -117,17 +133,23 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_legacy_list_keeps_formats_and_parameters(self):
-        """Старый list не получает размер страницы или новый фильтр."""
+        """Сохранить внутренний непостраничный метод клиента.
+
+        Этот метод больше не выбирается HTTP-роутером истории.
+        Его внутренний интерфейс данным этапом не удаляется.
+        """
 
         for payload in (self.rows, {"results": self.rows}):
             with self.subTest(payload_type=type(payload).__name__):
                 self.interact.reset_mock()
                 self.interact.return_value = payload
+
                 result = await self.client.list(
                     self.request,
                     project_id=self.project_id,
                     achievement_id=self.achievement_id,
                 )
+
                 self.assertEqual(len(result), 2)
                 self.interact.assert_awaited_once()
                 self.assertEqual(
@@ -140,7 +162,7 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_page_sends_filters_ordering_and_pagination(self):
-        """Передать фильтры и получить ровно одну страницу Registry."""
+        """Передать фильтры, порядок и одну страницу в Registry."""
 
         page = await self.fetch_page(
             {
@@ -150,12 +172,15 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
                 "previous": None,
             },
         )
+
         self.assertEqual(page.count, 3)
         self.assertEqual(len(page.results), 2)
         self.assertNotIn("next", page.model_dump())
         self.assertNotIn("previous", page.model_dump())
+
         self.interact.assert_awaited_once()
         arguments = self.interact.await_args.kwargs
+
         self.assertEqual(arguments["method"], Method.GET)
         self.assertEqual(arguments["registry_name"], "results")
         self.assertIs(arguments["active_records"], False)
@@ -175,24 +200,34 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
     async def test_page_without_filters_omits_them(self):
         """Не добавлять отсутствующие фильтры в запрос Registry."""
 
-        self.interact.return_value = {"count": 2, "results": self.rows}
+        self.interact.return_value = {
+            "count": 2,
+            "results": self.rows,
+        }
+
         await self.client.list_page(
             self.request,
             project_id=self.project_id,
             limit=2,
         )
+
         params = self.interact.await_args.kwargs["params"]
+
         self.assertNotIn("object_item", params)
         self.assertNotIn("data", params)
         self.assertEqual(params["offset"], 0)
 
     async def test_last_page_accepts_fewer_records(self):
-        """Последняя страница содержит остаток от общей выборки."""
+        """Последняя страница содержит остаток общей выборки."""
 
         page = await self.fetch_page(
-            {"count": 3, "results": [self.rows[1]]},
+            {
+                "count": 3,
+                "results": [self.rows[1]],
+            },
             offset=2,
         )
+
         self.assertEqual(page.count, 3)
         self.assertEqual(len(page.results), 1)
         self.assertEqual(
@@ -201,19 +236,23 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_empty_pages_are_accepted_at_or_after_end(self):
-        """Смещение за концом не превращать в ошибку формата."""
+        """Смещение на границе или за концом допускает пустую страницу."""
 
         for total, offset in ((0, 0), (2, 2), (2, 20)):
             with self.subTest(total=total, offset=offset):
                 page = await self.fetch_page(
-                    {"count": total, "results": []},
+                    {
+                        "count": total,
+                        "results": [],
+                    },
                     offset=offset,
                 )
+
                 self.assertEqual(page.count, total)
                 self.assertEqual(page.results, [])
 
     async def test_invalid_envelopes_are_rejected(self):
-        """Не подменять отсутствующий total длиной полученного массива."""
+        """Не подменять отсутствующее общее количество длиной массива."""
 
         cases = [
             None,
@@ -227,8 +266,12 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
             {"count": 2, "results": "invalid"},
             {"count": 2, "results": [self.rows[0]]},
             {"count": 1, "results": self.rows},
-            {"count": 3, "results": [*self.rows, self.rows[0]]},
+            {
+                "count": 3,
+                "results": [*self.rows, self.rows[0]],
+            },
         ]
+
         for payload in cases:
             with self.subTest(payload=payload):
                 with self.assertRaises(IncorrectFormatInRegistryException):
@@ -254,31 +297,44 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
         )
+
         for update in changes:
             with self.subTest(update=update):
                 rows = deepcopy(self.rows)
                 rows[0].update(update)
+
                 with self.assertRaises(IncorrectFormatInRegistryException):
-                    await self.fetch_page({"count": 2, "results": rows})
+                    await self.fetch_page(
+                        {
+                            "count": 2,
+                            "results": rows,
+                        },
+                    )
 
     async def test_duplicate_ids_are_rejected(self):
-        """Не возвращать повтор одной выдачи внутри страницы."""
+        """Не возвращать одну выдачу дважды внутри страницы."""
 
         with self.assertRaises(IncorrectFormatInRegistryException):
             await self.fetch_page(
-                {"count": 2, "results": [self.rows[0], self.rows[0]]},
+                {
+                    "count": 2,
+                    "results": [self.rows[0], self.rows[0]],
+                },
             )
 
     async def test_wrong_order_is_rejected_not_locally_sorted(self):
-        """Неверный порядок Registry нельзя исправлять после пагинации."""
+        """Не исправлять неверный состав страницы локальной сортировкой."""
 
         with self.assertRaises(IncorrectFormatInRegistryException):
             await self.fetch_page(
-                {"count": 2, "results": list(reversed(self.rows))},
+                {
+                    "count": 2,
+                    "results": list(reversed(self.rows)),
+                },
             )
 
     async def test_equal_dates_use_descending_id(self):
-        """При одинаковой дате вторым ключом является уникальный ID."""
+        """При одинаковой дате вторым ключом является ID по убыванию."""
 
         rows = [
             make_registry_row(
@@ -291,17 +347,31 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
             )
             for value in (2, 1)
         ]
-        page = await self.fetch_page({"count": 2, "results": rows})
-        self.assertEqual([row.id.int for row in page.results], [2, 1])
+
+        page = await self.fetch_page(
+            {
+                "count": 2,
+                "results": rows,
+            },
+        )
+
+        self.assertEqual(
+            [row.id.int for row in page.results],
+            [2, 1],
+        )
+
         with self.assertRaises(IncorrectFormatInRegistryException):
             await self.fetch_page(
-                {"count": 2, "results": list(reversed(rows))},
+                {
+                    "count": 2,
+                    "results": list(reversed(rows)),
+                },
             )
 
     async def test_invalid_parameters_do_not_call_registry(self):
-        """Внутренние вызовы также проверяют параметры страницы."""
+        """Проверять внутренние параметры до сетевого обращения."""
 
-        for limit, offset in (
+        cases = (
             (0, 0),
             (-1, 0),
             (True, 0),
@@ -311,7 +381,9 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
             (2, True),
             (2, 1.5),
             (2, "0"),
-        ):
+        )
+
+        for limit, offset in cases:
             with self.subTest(limit=limit, offset=offset):
                 with self.assertRaises(ValidationError):
                     await self.client.list_page(
@@ -320,12 +392,14 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
                         limit=limit,
                         offset=offset,
                     )
+
                 self.interact.assert_not_awaited()
 
     async def test_registry_timeout_is_not_suppressed(self):
-        """Ошибка зависимости не превращается в пустую страницу."""
+        """Не превращать таймаут зависимости в пустую страницу."""
 
         self.interact.side_effect = RegistryTimeoutException()
+
         with self.assertRaises(RegistryTimeoutException):
             await self.client.list_page(
                 self.request,
@@ -335,11 +409,14 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
-    """Проверить HTTP, реальный сервис, JWT и обратную совместимость."""
+    """Проверить HTTP-контракт, сервис, JWT и права доступа."""
 
     @classmethod
     def setUpClass(cls):
+        """Подготовить временный ключ для подписи тестового JWT."""
+
         super().setUpClass()
+
         cls.private_key = rsa.generate_private_key(
             public_exponent=65537,
             key_size=2048,
@@ -350,13 +427,17 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         ).decode("utf-8")
 
     def setUp(self):
+        """Создать приложение и независимые подмены методов клиента."""
+
         clear_context()
         self.addCleanup(clear_context)
+
         self.project_id = uuid4()
         self.achievement_id = uuid4()
         self.employee_id = uuid4()
         self.user_id = uuid4()
         self.when = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
         self.rows = [
             make_registry_row(
                 self.project_id,
@@ -371,6 +452,7 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
             RegistryAwardResult.model_validate(row)
             for row in self.rows
         ]
+
         self.app = FastAPI()
         self.app.state.auth_config = AuthConfig(
             debug_mode=DebugMode.PROD,
@@ -383,6 +465,7 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(award_router.router)
         self.app.include_router(catalog_router.router)
+
         register_exception_handlers(self.app)
         setup_openapi_docs(self.app)
 
@@ -395,6 +478,8 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         settings_patch.start()
         self.addCleanup(settings_patch.stop)
 
+        # Старый метод остаётся под наблюдением:
+        # HTTP-роутер не должен обращаться к нему ни в одном режиме.
         legacy_patch = patch.object(
             award_service.award_registry_client,
             "list",
@@ -404,12 +489,14 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.legacy = legacy_patch.start()
         self.addCleanup(legacy_patch.stop)
 
+        # Базовый ответ согласован с первой страницей по умолчанию:
+        # всего две записи и обе находятся на странице.
         page_patch = patch.object(
             award_service.award_registry_client,
             "list_page",
             new_callable=AsyncMock,
             return_value=RegistryAwardPage(
-                count=5,
+                count=2,
                 results=self.records,
             ),
         )
@@ -455,100 +542,118 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def assert_ok(self, response):
+        """Проверить успешный стандартный конверт."""
+
         self.assertEqual(response.status_code, 200, response.text)
+
         body = response.json()
         self.assertEqual(set(body), {"detail", "data", "info"})
         self.assertEqual(body["detail"]["code"], "OK")
+        self.assertIsInstance(body["data"], list)
+
         return body
 
+    def assert_info(self, body, *, count, total, page, page_size):
+        """Проверить точный состав info без ссылок страниц."""
+
+        self.assertEqual(
+            body["info"],
+            {
+                "api_version": settings.VERSION,
+                "count": count,
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            },
+        )
+
     def assert_no_registry(self):
+        """Проверить отсутствие обращений к обоим методам клиента."""
+
         self.legacy.assert_not_awaited()
         self.page.assert_not_awaited()
 
-    def assert_link(self, link, *, offset, filters=None):
-        """Ссылка должна оставаться на том же публичном endpoint."""
+    async def test_default_request_uses_first_page(self):
+        """Без параметров использовать list_page с размером 50."""
 
-        self.assertTrue(link.startswith("?"))
-        expected = {
-            "limit": ["2"],
-            "offset": [str(offset)],
-        }
-        if filters:
-            expected.update({
-                key: [value]
-                for key, value in filters.items()
-            })
-        self.assertEqual(parse_qs(link[1:]), expected)
-        resolved = urljoin(
-            "https://frontend.test/api/boost/achievement-awards",
-            link,
+        body = self.assert_ok(await self.get())
+
+        self.assert_info(
+            body,
+            count=2,
+            total=2,
+            page=1,
+            page_size=50,
         )
-        self.assertTrue(
-            resolved.startswith(
-                "https://frontend.test/api/boost/achievement-awards?",
+        self.assertEqual(len(body["data"]), 2)
+
+        self.page.assert_awaited_once()
+        self.assertEqual(
+            self.page.await_args.kwargs,
+            {
+                "project_id": self.project_id,
+                "limit": 50,
+                "offset": 0,
+                "achievement_id": None,
+                "employee_id": None,
+            },
+        )
+        self.legacy.assert_not_awaited()
+
+    async def test_filters_are_forwarded_without_legacy_list(self):
+        """Передать оба фильтра постраничному методу клиента."""
+
+        body = self.assert_ok(
+            await self.get(
+                {
+                    "achievement_id": str(self.achievement_id),
+                    "employee_id": str(self.employee_id),
+                },
             ),
         )
 
-    async def test_legacy_response_has_exact_previous_info(self):
-        """Без параметров страницы нет новых полей или вызова list_page."""
-
-        body = self.assert_ok(await self.get())
-        self.assertEqual(
-            body["info"],
-            {"api_version": settings.VERSION, "count": 2},
+        self.assert_info(
+            body,
+            count=2,
+            total=2,
+            page=1,
+            page_size=50,
         )
-        self.assertEqual(len(body["data"]), 2)
-        self.legacy.assert_awaited_once()
-        self.assertEqual(
-            self.legacy.await_args.kwargs,
-            {
-                "project_id": self.project_id,
-                "achievement_id": None,
-            },
-        )
-        self.page.assert_not_awaited()
-
-    async def test_legacy_filters_and_sorting_are_preserved(self):
-        """Старый сервис по-прежнему фильтрует получателя и сортирует."""
-
-        other = deepcopy(self.rows[0])
-        other["id"] = str(uuid4())
-        other["data"]["employee_id"] = str(uuid4())
-        self.legacy.return_value = [
-            self.records[1],
-            RegistryAwardResult.model_validate(other),
-            self.records[0],
-        ]
-        body = self.assert_ok(await self.get({
-            "achievement_id": str(self.achievement_id),
-            "employee_id": str(self.employee_id),
-        }))
         self.assertEqual(
             [item["id"] for item in body["data"]],
             [row["id"] for row in self.rows],
         )
+
+        self.page.assert_awaited_once()
         self.assertEqual(
-            set(body["info"]),
-            {"api_version", "count"},
-        )
-        self.assertEqual(body["info"]["count"], 2)
-        self.assertEqual(
-            self.legacy.await_args.kwargs,
+            self.page.await_args.kwargs,
             {
                 "project_id": self.project_id,
+                "limit": 50,
+                "offset": 0,
                 "achievement_id": self.achievement_id,
+                "employee_id": self.employee_id,
             },
         )
-        self.page.assert_not_awaited()
+        self.legacy.assert_not_awaited()
 
-    async def test_limit_only_enables_page_with_zero_offset(self):
-        """Размер страницы должен быть задан явно."""
+    async def test_per_page_only_uses_first_page(self):
+        """Размер без номера страницы означает page=1."""
 
-        body = self.assert_ok(await self.get({"limit": 2}))
-        self.assertEqual(body["info"]["count"], 2)
-        self.assertEqual(body["info"]["total"], 5)
-        self.assertNotIn("previous", body["info"])
-        self.assert_link(body["info"]["next"], offset=2)
+        self.page.return_value = RegistryAwardPage(
+            count=5,
+            results=self.records,
+        )
+
+        body = self.assert_ok(await self.get({"per_page": 2}))
+
+        self.assert_info(
+            body,
+            count=2,
+            total=5,
+            page=1,
+            page_size=2,
+        )
         self.page.assert_awaited_once()
         self.assertEqual(
             self.page.await_args.kwargs,
@@ -562,102 +667,151 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
         )
         self.legacy.assert_not_awaited()
 
-    async def test_middle_page_links_preserve_both_filters(self):
-        """В обеих ссылках сохраняются проверенные фильтры."""
+    async def test_middle_page_preserves_both_filters(self):
+        """Для второй страницы вычислить offset=2 и сохранить фильтры."""
 
-        filters = {
-            "achievement_id": str(self.achievement_id),
-            "employee_id": str(self.employee_id),
-        }
-        body = self.assert_ok(await self.get({
-            **filters,
-            "limit": 2,
-            "offset": 2,
-        }))
-        self.assert_link(
-            body["info"]["next"],
-            offset=4,
-            filters=filters,
+        self.page.return_value = RegistryAwardPage(
+            count=5,
+            results=self.records,
         )
-        self.assert_link(
-            body["info"]["previous"],
-            offset=0,
-            filters=filters,
+
+        body = self.assert_ok(
+            await self.get(
+                {
+                    "page": 2,
+                    "per_page": 2,
+                    "achievement_id": str(self.achievement_id),
+                    "employee_id": str(self.employee_id),
+                },
+            ),
         )
-        arguments = self.page.await_args.kwargs
+
+        self.assert_info(
+            body,
+            count=2,
+            total=5,
+            page=2,
+            page_size=2,
+        )
         self.assertEqual(
-            arguments["achievement_id"],
-            self.achievement_id,
+            self.page.await_args.kwargs,
+            {
+                "project_id": self.project_id,
+                "limit": 2,
+                "offset": 2,
+                "achievement_id": self.achievement_id,
+                "employee_id": self.employee_id,
+            },
         )
-        self.assertEqual(
-            arguments["employee_id"],
-            self.employee_id,
-        )
-        self.assertEqual(arguments["offset"], 2)
         self.legacy.assert_not_awaited()
 
-    async def test_last_page_omits_next(self):
+    async def test_last_page_keeps_requested_page_size(self):
+        """Не заменять page_size фактическим остатком последней страницы."""
+
         self.page.return_value = RegistryAwardPage(
             count=5,
             results=[self.records[1]],
         )
-        body = self.assert_ok(
-            await self.get({"limit": 2, "offset": 4}),
-        )
-        self.assertEqual(body["info"]["count"], 1)
-        self.assertEqual(body["info"]["total"], 5)
-        self.assertNotIn("next", body["info"])
-        self.assert_link(body["info"]["previous"], offset=2)
 
-    async def test_offset_after_end_returns_empty_page_and_total(self):
+        body = self.assert_ok(
+            await self.get(
+                {
+                    "page": 3,
+                    "per_page": 2,
+                },
+            ),
+        )
+
+        self.assert_info(
+            body,
+            count=1,
+            total=5,
+            page=3,
+            page_size=2,
+        )
+        self.assertEqual(len(body["data"]), 1)
+        self.assertEqual(
+            self.page.await_args.kwargs["offset"],
+            4,
+        )
+
+    async def test_page_after_end_returns_empty_data_and_total(self):
+        """За концом выборки сохранить total и запрошенный номер страницы."""
+
         self.page.return_value = RegistryAwardPage(
             count=5,
             results=[],
         )
-        body = self.assert_ok(
-            await self.get({"limit": 2, "offset": 10}),
-        )
-        self.assertEqual(body["data"], [])
-        self.assertEqual(body["info"]["count"], 0)
-        self.assertEqual(body["info"]["total"], 5)
-        self.assertNotIn("next", body["info"])
-        self.assert_link(body["info"]["previous"], offset=8)
 
-    async def test_empty_first_page_omits_both_links(self):
+        body = self.assert_ok(
+            await self.get(
+                {
+                    "page": 6,
+                    "per_page": 2,
+                },
+            ),
+        )
+
+        self.assertEqual(body["data"], [])
+        self.assert_info(
+            body,
+            count=0,
+            total=5,
+            page=6,
+            page_size=2,
+        )
+        self.assertEqual(
+            self.page.await_args.kwargs["offset"],
+            10,
+        )
+
+    async def test_empty_first_page_has_complete_info(self):
+        """Сохранить успешный ответ и метаданные полностью пустой выборки."""
+
         self.page.return_value = RegistryAwardPage(
             count=0,
             results=[],
         )
-        body = self.assert_ok(await self.get({"limit": 2}))
+
+        body = self.assert_ok(await self.get({"per_page": 2}))
+
         self.assertEqual(body["data"], [])
-        self.assertEqual(
-            body["info"],
-            {
-                "api_version": settings.VERSION,
-                "count": 0,
-                "total": 0,
-            },
+        self.assert_info(
+            body,
+            count=0,
+            total=0,
+            page=1,
+            page_size=2,
         )
 
     async def test_invalid_queries_are_rejected_before_registry(self):
-        """Включая offset=0 без limit и пустые значения параметров."""
+        """Отклонить неверные значения и прежние публичные параметры."""
 
         cases = (
+            {"page": 0},
+            {"page": -1},
+            {"page": "bad"},
+            {"page": ""},
+            {"page": "null"},
+            {"page": "1.5"},
+            {"per_page": 0},
+            {"per_page": -1},
+            {"per_page": "bad"},
+            {"per_page": ""},
+            {"per_page": "null"},
+            {"per_page": "1.5"},
+            {"limit": 2},
             {"offset": 0},
-            {"offset": 20},
-            {"offset": -1},
-            {"limit": 0},
-            {"limit": -1},
-            {"limit": "bad"},
-            {"limit": ""},
-            {"limit": "null"},
-            {"limit": 2, "offset": -1},
-            {"limit": 2, "offset": "bad"},
-            {"limit": 2, "offset": ""},
+            {"limit": "", "offset": ""},
+            {"limit": 2, "offset": 2},
+            {"page": 2, "per_page": 2, "limit": 2},
+            {"page": 2, "per_page": 2, "offset": 2},
         )
+
         for params in cases:
             with self.subTest(params=params):
                 response = await self.get(params)
+
                 self.assertEqual(
                     response.status_code,
                     400,
@@ -674,73 +828,131 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_no_registry()
 
     async def test_two_pages_have_distinct_award_ids(self):
-        """ID выдач не заменяются ID шаблона при передаче страниц."""
+        """Сохранить идентификаторы выдач при переходе между страницами."""
 
-        third = RegistryAwardResult.model_validate(make_registry_row(
-            self.project_id,
-            self.achievement_id,
-            self.employee_id,
-            self.user_id,
-            self.when - timedelta(days=2),
-        ))
+        third = RegistryAwardResult.model_validate(
+            make_registry_row(
+                self.project_id,
+                self.achievement_id,
+                self.employee_id,
+                self.user_id,
+                self.when - timedelta(days=2),
+            ),
+        )
+
         self.page.side_effect = [
-            RegistryAwardPage(count=3, results=self.records),
-            RegistryAwardPage(count=3, results=[third]),
+            RegistryAwardPage(
+                count=3,
+                results=self.records,
+            ),
+            RegistryAwardPage(
+                count=3,
+                results=[third],
+            ),
         ]
+
         first = self.assert_ok(
-            await self.get({"limit": 2, "offset": 0}),
+            await self.get(
+                {
+                    "page": 1,
+                    "per_page": 2,
+                },
+            ),
         )
         second = self.assert_ok(
-            await self.get({"limit": 2, "offset": 2}),
+            await self.get(
+                {
+                    "page": 2,
+                    "per_page": 2,
+                },
+            ),
         )
-        ids = [
+
+        identifiers = [
             item["id"]
             for body in (first, second)
             for item in body["data"]
         ]
-        self.assertEqual(len(ids), 3)
-        self.assertEqual(len(set(ids)), 3)
-        self.assertEqual(first["info"]["total"], 3)
-        self.assertEqual(second["info"]["total"], 3)
+
+        self.assertEqual(len(identifiers), 3)
+        self.assertEqual(len(set(identifiers)), 3)
+        self.assertEqual(
+            identifiers,
+            [str(record.id) for record in [*self.records, third]],
+        )
+        self.assert_info(
+            first,
+            count=2,
+            total=3,
+            page=1,
+            page_size=2,
+        )
+        self.assert_info(
+            second,
+            count=1,
+            total=3,
+            page=2,
+            page_size=2,
+        )
         self.assertEqual(self.page.await_count, 2)
+        self.assertEqual(
+            [
+                call.kwargs["offset"]
+                for call in self.page.await_args_list
+            ],
+            [0, 2],
+        )
         self.legacy.assert_not_awaited()
 
-    async def test_authorized_and_granted_modes_work_in_both_paths(self):
-        """Новый режим не меняет допустимые уровни доступа истории."""
+    async def test_authorized_and_granted_modes_allow_valid_queries(self):
+        """Сохранить допустимые режимы доступа с корректной пагинацией."""
 
         for level in (AccessLevel.AUTHORIZED, AccessLevel.GRANTED):
-            with self.subTest(level=level):
-                self.app.state.auth_config.permissions[
-                    HISTORY_PERMISSION
-                ] = level
-                self.legacy.reset_mock()
-                self.page.reset_mock()
-                self.assert_ok(await self.get())
-                self.assert_ok(await self.get({"limit": 2}))
-                self.legacy.assert_awaited_once()
-                self.page.assert_awaited_once()
+            for params in (None, {"page": 1, "per_page": 2}):
+                with self.subTest(level=level, params=params):
+                    self.app.state.auth_config.permissions[
+                        HISTORY_PERMISSION
+                    ] = level
+
+                    self.legacy.reset_mock()
+                    self.page.reset_mock()
+
+                    body = self.assert_ok(await self.get(params))
+
+                    self.assert_info(
+                        body,
+                        count=2,
+                        total=2,
+                        page=1,
+                        page_size=50 if params is None else 2,
+                    )
+                    self.page.assert_awaited_once()
+                    self.legacy.assert_not_awaited()
 
     async def test_missing_open_and_blocked_rules_are_denied(self):
-        """Прикладной сервис не разрешает историю без допустимого правила."""
+        """Сохранить запрет истории без допустимого правила доступа.
 
-        for level in (
-            None,
-            AccessLevel.OPEN,
-            AccessLevel.BLOCKED,
-        ):
-            with self.subTest(level=level):
-                permissions = (
-                    {}
-                    if level is None
-                    else {HISTORY_PERMISSION: level}
-                )
-                self.app.state.auth_config = AuthConfig(
-                    debug_mode=DebugMode.PROD,
-                    permissions=permissions,
-                    groups={},
-                )
-                for params in (None, {"limit": 2}):
+        Запросы валидны по формату, поэтому проверяется именно
+        доступ, а не приоритет ошибки некорректной пагинации.
+        """
+
+        for level in (None, AccessLevel.OPEN, AccessLevel.BLOCKED):
+            permissions = (
+                {}
+                if level is None
+                else {HISTORY_PERMISSION: level}
+            )
+
+            self.app.state.auth_config = AuthConfig(
+                debug_mode=DebugMode.PROD,
+                permissions=permissions,
+                groups={},
+            )
+
+            for params in (None, {"page": 1, "per_page": 2}):
+                with self.subTest(level=level, params=params):
                     response = await self.get(params)
+
                     self.assertEqual(
                         response.status_code,
                         403,
@@ -748,37 +960,44 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assert_no_registry()
 
-    async def test_disabled_auth_is_denied_in_both_paths(self):
+    async def test_disabled_auth_is_denied_for_valid_queries(self):
         """Сохранить сервисный запрет истории при AUTH_ENABLED=false."""
 
         with patch.object(settings, "AUTH_ENABLED", False):
-            for params in (None, {"limit": 2}):
-                response = await self.get(params)
-                self.assertEqual(
-                    response.status_code,
-                    403,
-                    response.text,
-                )
-                self.assert_no_registry()
+            for params in (None, {"page": 1, "per_page": 2}):
+                with self.subTest(params=params):
+                    response = await self.get(params)
+
+                    self.assertEqual(
+                        response.status_code,
+                        403,
+                        response.text,
+                    )
+                    self.assert_no_registry()
 
     async def test_dependency_errors_are_not_empty_successes(self):
-        """Сохранить категории ошибок Registry в обоих режимах."""
+        """Проверить ошибки фактически используемого list_page.
 
-        for error_type, expected_status in (
+        Как запрос без параметров, так и явная страница
+        обращаются к одному постраничному методу клиента.
+        """
+
+        cases = (
             (IncorrectFormatInRegistryException, 424),
             (RegistryTimeoutException, 504),
-        ):
-            for params, operation in (
-                (None, self.legacy),
-                ({"limit": 2}, self.page),
-            ):
+        )
+
+        for error_type, expected_status in cases:
+            for params in (None, {"page": 1, "per_page": 2}):
                 with self.subTest(
                     error=error_type.__name__,
                     params=params,
                 ):
-                    operation.side_effect = error_type()
+                    self.page.reset_mock()
+                    self.page.side_effect = error_type()
+
                     response = await self.get(params)
-                    operation.side_effect = None
+
                     self.assertEqual(
                         response.status_code,
                         expected_status,
@@ -792,158 +1011,136 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
                         response.json()["detail"]["code"],
                         "REGISTRY_ERROR",
                     )
+                    self.page.assert_awaited_once()
+                    self.legacy.assert_not_awaited()
 
-    async def test_catalog_keeps_current_frontend_parameters(self):
-        """Не менять уже используемые запросы каталога на 50 и 100 записей."""
+        self.page.side_effect = None
 
-        record = Achievement(
-            id=self.achievement_id,
-            project_id=self.project_id,
-            name="Ачивка",
-            data={"status": "active"},
-        )
+    async def test_catalog_uses_page_parameters_for_fifty_and_hundred(self):
+        """Передать размеры 50 и 100 через новый публичный контракт.
+
+        Здесь проверяется HTTP-преобразование и сохранение фильтров.
+        Реальный предел Registry этим тестом не устанавливается.
+        """
+
+        records = [
+            Achievement(
+                id=uuid4(),
+                project_id=self.project_id,
+                name=f"Ачивка {index}",
+                data={"status": "active"},
+            )
+            for index in range(2)
+        ]
+
         with patch.object(
             catalog_router.achievement_service,
             "list",
             new_callable=AsyncMock,
             return_value=AchievementList(
-                count=1,
-                results=[record],
+                count=2,
+                results=records,
             ),
-        ) as operation:
-            for params in (
-                {"limit": 50, "offset": 0},
-                {"limit": 100},
-            ):
-                with self.subTest(params=params):
-                    operation.reset_mock()
+        ) as catalog:
+            for size in (50, 100):
+                with self.subTest(per_page=size):
+                    catalog.reset_mock()
+
                     body = self.assert_ok(
                         await self.get(
-                            params,
+                            {
+                                "page": 1,
+                                "per_page": size,
+                                "search": "Ачивка",
+                                "ordering": "-created_date",
+                                "object_code": "example",
+                            },
                             path="/achievements",
                         ),
                     )
+
+                    self.assert_info(
+                        body,
+                        count=2,
+                        total=2,
+                        page=1,
+                        page_size=size,
+                    )
+                    catalog.assert_awaited_once()
                     self.assertEqual(
-                        body["info"],
+                        catalog.await_args.kwargs,
                         {
-                            "api_version": settings.VERSION,
-                            "count": 1,
-                            "total": 1,
+                            "limit": size,
+                            "offset": 0,
+                            "search": "Ачивка",
+                            "ordering": "-created_date",
+                            "object_code": "example",
                         },
                     )
-                    operation.assert_awaited_once()
-                    self.assertEqual(
-                        operation.await_args.kwargs,
-                        {
-                            "limit": params["limit"],
-                            "offset": params.get("offset"),
-                            "search": None,
-                            "ordering": None,
-                            "object_code": None,
-                        },
-                    )
+
         self.assert_no_registry()
 
-    def test_openapi_describes_optional_parameters_and_links(self):
-        """Проверить структуру пагинации без зависимости от пояснений."""
+    def test_openapi_describes_page_parameters_without_links(self):
+        """Проверить параметры и схему info действующего GET истории."""
 
         schema = self.app.openapi()
         operation = schema["paths"]["/achievement-awards"]["get"]
 
-        self.assertEqual(operation.get("summary", ""), "")
-        self.assertEqual(operation.get("description", ""), "")
-
-        parameters = {
-            parameter["name"]: parameter
-            for parameter in operation["parameters"]
-            if parameter["in"] == "query"
+        params = {
+            item["name"]: item
+            for item in operation["parameters"]
+            if item["in"] == "query"
         }
 
-        self.assertEqual(
-            set(parameters),
-            {"achievement_id", "employee_id", "limit", "offset"},
-        )
+        self.assertIn("page", params)
+        self.assertIn("per_page", params)
+        self.assertNotIn("limit", params)
+        self.assertNotIn("offset", params)
+        self.assertIn("achievement_id", params)
+        self.assertIn("employee_id", params)
 
-        for name, minimum in (("limit", 1), ("offset", 0)):
+        for name, default in (("page", 1), ("per_page", 50)):
             with self.subTest(parameter=name):
-                parameter = parameters[name]
-                self.assertIs(parameter.get("required", False), False)
-                parameter_schema = parameter["schema"]
-                self.assertIsNone(parameter_schema.get("default"))
-
-                variants = parameter_schema.get("anyOf", [parameter_schema])
-                integer_variants = [
-                    item
-                    for item in variants
-                    if item.get("type") == "integer"
-                ]
-
-                self.assertEqual(len(integer_variants), 1)
-                self.assertEqual(integer_variants[0]["minimum"], minimum)
-                self.assertTrue(
-                    any(item.get("type") == "null" for item in variants)
+                self.assertFalse(params[name].get("required", False))
+                self.assertEqual(
+                    params[name]["schema"]["type"],
+                    "integer",
                 )
-
-        for name in ("achievement_id", "employee_id"):
-            with self.subTest(filter=name):
-                parameter = parameters[name]
-                self.assertIs(parameter.get("required", False), False)
-                variants = parameter["schema"].get(
-                    "anyOf",
-                    [parameter["schema"]],
+                self.assertEqual(
+                    params[name]["schema"]["minimum"],
+                    1,
                 )
-                self.assertTrue(
-                    any(
-                        item.get("type") == "string"
-                        and item.get("format") == "uuid"
-                        for item in variants
-                    )
+                self.assertEqual(
+                    params[name]["schema"]["default"],
+                    default,
                 )
 
         response_schema = operation["responses"]["200"]["content"][
             "application/json"
         ]["schema"]
 
+        schemas = schema["components"]["schemas"]
+        response_name = response_schema["$ref"].rsplit("/", 1)[1]
+        info_schema = schemas[response_name]["properties"]["info"]
+
         self.assertEqual(
-            response_schema,
-            {"$ref": "#/components/schemas/AchievementAwardsResponse"},
+            info_schema["$ref"],
+            "#/components/schemas/PaginationResponseInfo",
         )
 
-        models = schema["components"]["schemas"]
-        envelope = models["AchievementAwardsResponse"]
+        pagination_info = schemas["PaginationResponseInfo"]
+
         self.assertEqual(
-            set(envelope["properties"]),
-            {"detail", "data", "info"},
-        )
-        self.assertTrue(
-            {"detail", "data", "info"}.issubset(envelope["required"])
-        )
-        self.assertEqual(envelope["properties"]["data"]["type"], "array")
-        self.assertEqual(
-            envelope["properties"]["data"]["items"],
-            {"$ref": "#/components/schemas/AchievementAward"},
+            set(pagination_info["properties"]),
+            {"api_version", "count", "total", "page", "page_size"},
         )
         self.assertEqual(
-            envelope["properties"]["info"],
-            {"$ref": "#/components/schemas/ResponseInfo"},
+            set(pagination_info["required"]),
+            {"count", "total", "page", "page_size"},
         )
-
-        info = models["ResponseInfo"]["properties"]
-
-        for name in ("count", "total"):
-            self.assertEqual(info[name]["type"], "integer")
-
-        for name in ("next", "previous"):
-            with self.subTest(link=name):
-                self.assertEqual(
-                    {item["type"] for item in info[name]["anyOf"]},
-                    {"string", "null"},
-                )
-                self.assertIsNone(info[name].get("default"))
-
-        self.assertIn(
-            {"BearerAuth": []},
-            operation.get("security", []),
+        self.assertIs(
+            pagination_info["additionalProperties"],
+            False,
         )
 
 

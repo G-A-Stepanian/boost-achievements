@@ -1,16 +1,10 @@
 """HTTP-контракт чтения ачивок.
 
-Набор проверяет форму ответов реального роутера приложения.
-Предметные сервисы заменены моками: обращения к Registry
-и другим внешним API не выполняются.
+Проверяется настоящий роутер с подменённым сервисом.
+Каталог использует page/per_page и постраничный info.
 
-У тестового приложения явно задана изолированная конфигурация
-доступа DEV с открытыми методами. Это позволяет проверять
-HTTP-контракт независимо от значения AUTH_ENABLED при импорте
-роутера.
-
-Проверки JWT, прав доступа и production-конфигурации выполняются
-в отдельных тестах авторизации.
+Авторизация изолирована конфигурацией DEV.
+Её настоящие проверки остаются в отдельных наборах.
 """
 
 import importlib
@@ -36,15 +30,16 @@ router_module = importlib.import_module("app.routers.achievements")
 class AchievementReadResponseContractTests(
     unittest.IsolatedAsyncioTestCase,
 ):
-    """Проверяет реальные HTTP-ответы GET-маршрутов ачивок."""
+    """Проверить ответы каталога и одиночной карточки."""
 
     def setUp(self):
+        """Подготовить изолированное приложение и сервисные подмены."""
+
         clear_context()
         self.addCleanup(clear_context)
 
         self.project_id = uuid4()
         self.achievement_id = uuid4()
-
         self.achievement = Achievement(
             id=self.achievement_id,
             project_id=self.project_id,
@@ -64,15 +59,11 @@ class AchievementReadResponseContractTests(
 
         self.list_mock = AsyncMock(
             return_value=AchievementList(
-                count=25,
-                next=None,
-                previous=None,
+                count=1,
                 results=[self.achievement],
             ),
         )
-        self.get_mock = AsyncMock(
-            return_value=self.achievement,
-        )
+        self.get_mock = AsyncMock(return_value=self.achievement)
 
         service_patch = patch.multiple(
             router_module.achievement_service,
@@ -83,21 +74,17 @@ class AchievementReadResponseContractTests(
         self.addCleanup(service_patch.stop)
 
         self.app = FastAPI()
-
-        # Конфигурация принадлежит только этому тестовому приложению.
-        # Production-настройки и глобальный AUTH_ENABLED не меняются.
         self.app.state.auth_config = AuthConfig(
             debug_mode=DebugMode.DEV,
             permissions={},
             groups={},
         )
-
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
 
     async def get(self, path, *, params=None):
-        """Выполняет HTTP-запрос без внешних интеграций."""
+        """Вызвать приложение без внешнего сервера."""
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
@@ -116,27 +103,18 @@ class AchievementReadResponseContractTests(
             )
 
     def assert_success_envelope(self, response):
-        """Проверяет обязательный detail и массив предметных данных."""
+        """Проверить стандартный успешный конверт."""
 
-        self.assertEqual(
-            response.status_code,
-            200,
-            response.text,
-        )
+        self.assertEqual(response.status_code, 200, response.text)
 
         payload = response.json()
-
-        self.assertIn("detail", payload)
-        self.assertIn("data", payload)
-        self.assertIn("info", payload)
-
-        self.assertEqual(payload["detail"]["code"], "OK")
-        self.assertIsInstance(
-            payload["detail"]["message"],
-            str,
+        self.assertEqual(
+            set(payload),
+            {"detail", "data", "info"},
         )
+        self.assertEqual(payload["detail"]["code"], "OK")
+        self.assertIsInstance(payload["detail"]["message"], str)
         self.assertTrue(payload["detail"]["message"])
-
         self.assertIsInstance(payload["data"], list)
         self.assertEqual(
             payload["info"]["api_version"],
@@ -146,16 +124,17 @@ class AchievementReadResponseContractTests(
         return payload
 
     async def test_catalog_returns_items_in_data_and_totals_in_info(self):
-        """Количество страницы и общее количество не смешиваются."""
+        """Не смешивать длину последней страницы с общим количеством."""
+
+        self.list_mock.return_value = AchievementList(
+            count=21,
+            results=[self.achievement],
+        )
 
         response = await self.get(
             "/achievements",
-            params={
-                "limit": 10,
-                "offset": 20,
-            },
+            params={"page": 3, "per_page": 10},
         )
-
         payload = self.assert_success_envelope(response)
 
         self.assertEqual(len(payload["data"]), 1)
@@ -163,31 +142,42 @@ class AchievementReadResponseContractTests(
             payload["data"][0]["id"],
             str(self.achievement_id),
         )
-        self.assertEqual(payload["info"]["count"], 1)
-        self.assertEqual(payload["info"]["total"], 25)
-
+        self.assertEqual(
+            payload["info"],
+            {
+                "api_version": settings.VERSION,
+                "count": 1,
+                "total": 21,
+                "page": 3,
+                "page_size": 10,
+            },
+        )
         self.assertNotIn("count", payload)
         self.assertNotIn("results", payload)
-        self.assertNotIn("next", payload)
-        self.assertNotIn("previous", payload)
+        self.assertNotIn("next", payload["info"])
+        self.assertNotIn("previous", payload["info"])
 
         self.list_mock.assert_awaited_once()
         self.get_mock.assert_not_awaited()
 
     async def test_catalog_preserves_query_parameters(self):
-        """Изменение ответа не должно менять аргументы сервиса."""
+        """Преобразовать страницу и сохранить остальные фильтры."""
+
+        self.list_mock.return_value = AchievementList(
+            count=21,
+            results=[self.achievement],
+        )
 
         response = await self.get(
             "/achievements",
             params={
-                "limit": 10,
-                "offset": 20,
+                "page": 3,
+                "per_page": 10,
                 "search": "Первый",
                 "ordering": "name",
                 "object_code": "boost_first_step",
             },
         )
-
         self.assert_success_envelope(response)
 
         self.list_mock.assert_awaited_once()
@@ -203,11 +193,10 @@ class AchievementReadResponseContractTests(
         )
 
     async def test_catalog_preserves_item_fields(self):
-        """Внешний конверт не изменяет содержимое предметной модели."""
+        """Не изменять предметную модель при добавлении метаданных."""
 
         response = await self.get("/achievements")
         payload = self.assert_success_envelope(response)
-
         actual = Achievement.model_validate(payload["data"][0])
 
         self.assertEqual(
@@ -218,9 +207,11 @@ class AchievementReadResponseContractTests(
             actual.data["image_url"],
             "https://storage.invalid/icon.png",
         )
+        self.assertEqual(payload["info"]["page"], 1)
+        self.assertEqual(payload["info"]["page_size"], 50)
 
     async def test_card_returns_exactly_one_item_in_data(self):
-        """Одиночная карточка также использует массив data."""
+        """Сохранить массив из одного объекта в ответе карточки."""
 
         response = await self.get(
             f"/achievements/{self.achievement_id}",
@@ -228,9 +219,7 @@ class AchievementReadResponseContractTests(
         payload = self.assert_success_envelope(response)
 
         self.assertEqual(len(payload["data"]), 1)
-
         actual = Achievement.model_validate(payload["data"][0])
-
         self.assertEqual(
             actual.model_dump(mode="json"),
             self.achievement.model_dump(mode="json"),
@@ -244,7 +233,7 @@ class AchievementReadResponseContractTests(
         self.list_mock.assert_not_awaited()
 
     async def test_missing_card_keeps_domain_error_without_data(self):
-        """Ошибка не превращается в успешный ответ с пустым списком."""
+        """Не превращать отсутствие карточки в успешную коллекцию."""
 
         self.get_mock.side_effect = AchievementNotFound()
 
@@ -252,14 +241,8 @@ class AchievementReadResponseContractTests(
             f"/achievements/{self.achievement_id}",
         )
 
-        self.assertEqual(
-            response.status_code,
-            404,
-            response.text,
-        )
-
+        self.assertEqual(response.status_code, 404, response.text)
         payload = response.json()
-
         self.assertEqual(set(payload), {"detail"})
         self.assertEqual(
             payload["detail"]["code"],
@@ -267,37 +250,43 @@ class AchievementReadResponseContractTests(
         )
         self.get_mock.assert_awaited_once()
 
-    async def test_invalid_catalog_limit_does_not_call_service(self):
-        """Проверка параметров остаётся перед вызовом сервиса."""
-
-        response = await self.get(
-            "/achievements",
-            params={"limit": 0},
-        )
-
-        self.assertEqual(
-            response.status_code,
-            400,
-            response.text,
-        )
-        self.assertEqual(
-            set(response.json()),
-            {"detail"},
-        )
-        self.list_mock.assert_not_awaited()
-        self.get_mock.assert_not_awaited()
-
-    def test_openapi_uses_standard_read_response_models(self):
-        """Документация описывает тот же конверт, что и HTTP."""
-
-        document = self.app.openapi()
+    async def test_invalid_catalog_query_does_not_call_service(self):
+        """Отклонить неверную пагинацию и старые имена параметров."""
 
         cases = (
-            (
-                "/achievements",
-                "AchievementsResponse",
-                False,
-            ),
+            {"page": 0},
+            {"per_page": 0},
+            {"page": "bad"},
+            {"limit": 10},
+            {"offset": 20},
+        )
+
+        for params in cases:
+            with self.subTest(params=params):
+                response = await self.get(
+                    "/achievements",
+                    params=params,
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    400,
+                    response.text,
+                )
+                self.assertEqual(set(response.json()), {"detail"})
+                self.assertEqual(
+                    response.json()["detail"]["code"],
+                    "BAD_REQUEST",
+                )
+                self.list_mock.assert_not_awaited()
+                self.get_mock.assert_not_awaited()
+
+    def test_openapi_uses_standard_read_response_models(self):
+        """Сохранить типизированный data и уточнить info каталога."""
+
+        document = self.app.openapi()
+        cases = (
+            ("/achievements", "AchievementsResponse", False),
             (
                 "/achievements/{achievement_id}",
                 "AchievementResponse",
@@ -307,10 +296,9 @@ class AchievementReadResponseContractTests(
 
         for path, model_name, single_item in cases:
             with self.subTest(path=path):
-                response_schema = (
-                    document["paths"][path]["get"]["responses"]["200"]
-                    ["content"]["application/json"]["schema"]
-                )
+                response_schema = document["paths"][path]["get"][
+                    "responses"
+                ]["200"]["content"]["application/json"]["schema"]
 
                 self.assertEqual(
                     response_schema["$ref"],
@@ -335,6 +323,11 @@ class AchievementReadResponseContractTests(
                 if single_item:
                     self.assertEqual(data_schema["minItems"], 1)
                     self.assertEqual(data_schema["maxItems"], 1)
+                else:
+                    self.assertEqual(
+                        properties["info"]["$ref"],
+                        "#/components/schemas/PaginationResponseInfo",
+                    )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,10 @@
-"""Проверки клиента Registry для каталога достижений."""
+"""Проверки клиента Registry для каталога достижений.
+
+Положительные постраничные ответы согласованы с count,
+limit и offset. Противоречивые страницы отклоняются.
+
+Внешнее взаимодействие полностью подменяется.
+"""
 
 import asyncio
 import unittest
@@ -21,37 +27,36 @@ from app.services.registry.achievement_client import (
 
 
 class AchievementRegistryClientTests(unittest.TestCase):
-    """Проверки преобразования ответов Registry."""
+    """Проверить преобразование ответов и параметры запросов."""
 
     def setUp(self):
+        """Создать клиента и независимую запись Registry."""
+
         self.project_id = uuid4()
         self.achievement_id = uuid4()
         self.request = object()
         self.client = AchievementRegistryClient(
             base_url="https://registry.test/api",
         )
-
         self.achievement_payload = {
             "id": str(self.achievement_id),
             "project_id": str(self.project_id),
             "object_code": "boost_first_step",
             "name": "Первый шаг",
-            "data": {
-                "status": "active",
-            },
-            "meta": {
-                "status": "active",
-            },
+            "data": {"status": "active"},
+            "meta": {"status": "active"},
         }
 
     def test_list_accepts_registry_envelope(self):
-        """Стандартный конверт Registry преобразуется в AchievementList."""
+        """Принять последнюю страницу: total=21, offset=20, одна запись."""
 
         async def check():
+            """Вызвать настоящий клиент с подготовленным ответом."""
+
             registry_response = {
-                "count": 1,
+                "count": 21,
                 "next": None,
-                "previous": None,
+                "previous": "https://registry.test/previous",
                 "results": [self.achievement_payload],
             }
 
@@ -69,11 +74,13 @@ class AchievementRegistryClientTests(unittest.TestCase):
                 )
 
             self.assertIsInstance(result, AchievementList)
-            self.assertEqual(result.count, 1)
+            self.assertEqual(result.count, 21)
+            self.assertEqual(len(result.results), 1)
             self.assertEqual(
                 result.results[0].id,
                 self.achievement_id,
             )
+            interact.assert_awaited_once()
 
             kwargs = interact.await_args.kwargs
             self.assertEqual(kwargs["registry_name"], "achievements")
@@ -88,9 +95,11 @@ class AchievementRegistryClientTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_list_accepts_plain_array(self):
-        """Массив объектов также поддерживается для совместимости."""
+        """Сохранить внутренний непостраничный разбор массива."""
 
         async def check():
+            """Вызвать клиент без параметров страницы."""
+
             with patch(
                 "app.services.registry.achievement_client."
                 "interact_with_registry",
@@ -113,29 +122,72 @@ class AchievementRegistryClientTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_invalid_list_response_is_rejected(self):
-        """Некорректный список Registry не должен возвращаться как успех."""
+        """Отклонить неверный формат и противоречивые страницы."""
 
         async def check():
-            with patch(
-                "app.services.registry.achievement_client."
-                "interact_with_registry",
-                new_callable=AsyncMock,
-                return_value={"results": "invalid"},
-            ):
-                with self.assertRaises(
-                    IncorrectFormatInRegistryException,
+            """Проверить старый и постраничный внутренние сценарии."""
+
+            cases = (
+                ({"results": "invalid"}, {}),
+                (
+                    {
+                        "count": 1,
+                        "results": [self.achievement_payload],
+                    },
+                    {"limit": 10, "offset": 20},
+                ),
+                (
+                    [self.achievement_payload],
+                    {"limit": 10, "offset": 0},
+                ),
+                (
+                    {"results": [self.achievement_payload]},
+                    {"limit": 10, "offset": 0},
+                ),
+                (
+                    {
+                        "count": "1",
+                        "results": [self.achievement_payload],
+                    },
+                    {"limit": 10, "offset": 0},
+                ),
+                (
+                    {
+                        "count": True,
+                        "results": [self.achievement_payload],
+                    },
+                    {"limit": 10, "offset": 0},
+                ),
+            )
+
+            for response, pagination in cases:
+                with self.subTest(
+                    response=response,
+                    pagination=pagination,
                 ):
-                    await self.client.list(
-                        self.request,
-                        project_id=self.project_id,
-                    )
+                    with patch(
+                        "app.services.registry.achievement_client."
+                        "interact_with_registry",
+                        new_callable=AsyncMock,
+                        return_value=response,
+                    ):
+                        with self.assertRaises(
+                            IncorrectFormatInRegistryException,
+                        ):
+                            await self.client.list(
+                                self.request,
+                                project_id=self.project_id,
+                                **pagination,
+                            )
 
         asyncio.run(check())
 
     def test_get_validates_achievement(self):
-        """Ответ get преобразуется в Achievement."""
+        """Преобразовать корректный ответ get в Achievement."""
 
         async def check():
+            """Проверить результат и идентификатор запроса."""
+
             with patch(
                 "app.services.registry.achievement_client."
                 "interact_with_registry",
@@ -157,9 +209,11 @@ class AchievementRegistryClientTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_get_invalid_response_is_rejected(self):
-        """Некорректный ответ get преобразуется в ошибку Registry."""
+        """Преобразовать неверный get в ошибку формата Registry."""
 
         async def check():
+            """Передать клиенту некорректную предметную запись."""
+
             with patch(
                 "app.services.registry.achievement_client."
                 "interact_with_registry",
@@ -177,9 +231,11 @@ class AchievementRegistryClientTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_create_sends_payload_and_validates_response(self):
-        """create передаёт данные без None-полей и валидирует ответ."""
+        """Передать данные создания без полей со значением None."""
 
         async def check():
+            """Проверить существующий контракт записи."""
+
             payload = AchievementCreate(
                 project_id=self.project_id,
                 name="Первый шаг",
@@ -211,9 +267,11 @@ class AchievementRegistryClientTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_patch_sends_payload_and_validates_response(self):
-        """patch передаёт изменения и валидирует ответ Registry."""
+        """Сохранить передачу частичного изменения в Registry."""
 
         async def check():
+            """Проверить метод, идентификатор и тело PATCH."""
+
             payload = AchievementPatch(
                 name="Обновлённая ачивка",
             )

@@ -1,14 +1,10 @@
 """HTTP-контракты истории и создания выдач ачивок.
 
-Тесты используют настоящий роутер и подменяют прикладные методы.
-Они не обращаются к Registry или сервису организаций.
+Проверяется настоящий роутер с подменёнными сервисными методами.
+Для GET подменяется list_page, а не прежний list.
 
-Тестовое приложение получает собственную конфигурацию доступа:
-DEV с открытыми методами. Глобальные настройки авторизации
-не изменяются.
-
-Проверки настоящей авторизации, получателя и администратора
-сохраняются в отдельных наборах тестов.
+Конфигурация DEV относится только к тестовому приложению.
+Настоящие проверки авторизации выполняются отдельно.
 """
 
 import importlib
@@ -28,7 +24,7 @@ from app.libs.session_context import SessionContextMiddleware
 from app.schemas.achievement_award import (
     AchievementAward,
     AchievementAwardCreate,
-    AchievementAwardList,
+    AchievementAwardPage,
 )
 
 
@@ -40,9 +36,11 @@ router_module = importlib.import_module(
 class AchievementAwardResponseContractTests(
     unittest.IsolatedAsyncioTestCase,
 ):
-    """Проверяет конверты без изменения бизнес-операций."""
+    """Проверить внешний конверт без запуска бизнес-интеграций."""
 
     def setUp(self):
+        """Создать приложение и изолировать все методы его сервиса."""
+
         clear_context()
         self.addCleanup(clear_context)
 
@@ -53,7 +51,6 @@ class AchievementAwardResponseContractTests(
         self.reason = "За выполнение первого задания"
 
         now = datetime.now(timezone.utc)
-
         self.award = AchievementAward(
             id=uuid4(),
             achievement_id=self.achievement_id,
@@ -70,59 +67,45 @@ class AchievementAwardResponseContractTests(
             },
         )
 
-        self.list_mock = AsyncMock(
-            return_value=AchievementAwardList(
+        self.page_mock = AsyncMock(
+            return_value=AchievementAwardPage(
                 count=2,
+                total=2,
                 results=[self.award, self.older_award],
             ),
         )
-        self.create_mock = AsyncMock(
-            return_value=self.award,
+        self.create_mock = AsyncMock(return_value=self.award)
+        self.legacy_mock = AsyncMock(
+            side_effect=AssertionError(
+                "HTTP-роутер не должен вызывать старый list",
+            ),
         )
 
-        # create — служебный аргумент patch.multiple.
-        # Методы подменяются по отдельности через patch.object.
-        list_patch = patch.object(
-            router_module.achievement_award_service,
-            "list",
-            new=self.list_mock,
-        )
-        list_patch.start()
-        self.addCleanup(list_patch.stop)
-
-        create_patch = patch.object(
-            router_module.achievement_award_service,
-            "create",
-            new=self.create_mock,
-        )
-        create_patch.start()
-        self.addCleanup(create_patch.stop)
-
-        self.assertIs(
-            router_module.achievement_award_service.list,
-            self.list_mock,
-        )
-        self.assertIs(
-            router_module.achievement_award_service.create,
-            self.create_mock,
-        )
+        for name, operation in (
+            ("list_page", self.page_mock),
+            ("create", self.create_mock),
+            ("list", self.legacy_mock),
+        ):
+            operation_patch = patch.object(
+                router_module.achievement_award_service,
+                name,
+                new=operation,
+            )
+            operation_patch.start()
+            self.addCleanup(operation_patch.stop)
 
         self.app = FastAPI()
-
-        # Конфигурация действует только внутри этого приложения.
-        # Production-настройки и глобальный AUTH_ENABLED не меняются.
         self.app.state.auth_config = AuthConfig(
             debug_mode=DebugMode.DEV,
             permissions={},
             groups={},
         )
-
         self.app.add_middleware(SessionContextMiddleware)
         self.app.include_router(router_module.router)
         register_exception_handlers(self.app)
 
     async def send(self, method, *, params=None, payload=None):
-        """Выполняет запрос без внешнего сервера и интеграций."""
+        """Вызвать приложение без внешнего сервера."""
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(
@@ -143,20 +126,16 @@ class AchievementAwardResponseContractTests(
             )
 
     def assert_envelope(self, response, expected_status):
-        """Проверяет общую форму успешного ответа."""
+        """Проверить общий успешный конверт."""
 
         self.assertEqual(
             response.status_code,
             expected_status,
             response.text,
         )
-
         body = response.json()
 
-        self.assertEqual(
-            set(body),
-            {"detail", "data", "info"},
-        )
+        self.assertEqual(set(body), {"detail", "data", "info"})
         self.assertEqual(body["detail"]["code"], "OK")
         self.assertTrue(body["detail"]["message"])
         self.assertIsInstance(body["data"], list)
@@ -164,17 +143,33 @@ class AchievementAwardResponseContractTests(
             body["info"]["api_version"],
             settings.VERSION,
         )
+        self.legacy_mock.assert_not_awaited()
 
         return body
 
+    def assert_no_service(self):
+        """Проверить отклонение запроса до сервисных методов."""
+
+        self.page_mock.assert_not_awaited()
+        self.create_mock.assert_not_awaited()
+        self.legacy_mock.assert_not_awaited()
+
     async def test_history_returns_items_and_preserves_order(self):
-        """Роут не меняет порядок, полученный от сервиса."""
+        """Не менять порядок и предметные поля результата сервиса."""
 
         response = await self.send("GET")
         body = self.assert_envelope(response, 200)
 
-        self.assertEqual(len(body["data"]), 2)
-        self.assertEqual(body["info"]["count"], 2)
+        self.assertEqual(
+            body["info"],
+            {
+                "api_version": settings.VERSION,
+                "count": 2,
+                "total": 2,
+                "page": 1,
+                "page_size": 50,
+            },
+        )
         self.assertNotIn("results", body)
         self.assertNotIn("count", body)
 
@@ -182,7 +177,6 @@ class AchievementAwardResponseContractTests(
             AchievementAward.model_validate(item)
             for item in body["data"]
         ]
-
         self.assertEqual(
             [item.model_dump(mode="json") for item in actual],
             [
@@ -191,43 +185,58 @@ class AchievementAwardResponseContractTests(
             ],
         )
 
-        self.list_mock.assert_awaited_once()
+        self.page_mock.assert_awaited_once()
         self.assertEqual(
-            self.list_mock.await_args.kwargs,
-            {"achievement_id": None, "employee_id": None},
+            self.page_mock.await_args.kwargs,
+            {
+                "limit": 50,
+                "offset": 0,
+                "achievement_id": None,
+                "employee_id": None,
+            },
         )
         self.create_mock.assert_not_awaited()
 
     async def test_history_preserves_achievement_filter(self):
+        """Передать фильтры и преобразованную страницу в сервис."""
+
+        self.page_mock.return_value = AchievementAwardPage(
+            count=1,
+            total=2,
+            results=[self.older_award],
+        )
+
         response = await self.send(
             "GET",
             params={
+                "page": 2,
+                "per_page": 1,
                 "achievement_id": str(self.achievement_id),
+                "employee_id": str(self.employee_id),
             },
         )
+        body = self.assert_envelope(response, 200)
 
-        self.assert_envelope(response, 200)
-        self.list_mock.assert_awaited_once()
+        self.assertEqual(body["info"]["page"], 2)
+        self.assertEqual(body["info"]["page_size"], 1)
+        self.page_mock.assert_awaited_once()
         self.assertEqual(
-            self.list_mock.await_args.kwargs,
+            self.page_mock.await_args.kwargs,
             {
+                "limit": 1,
+                "offset": 1,
                 "achievement_id": self.achievement_id,
-                "employee_id": None,
+                "employee_id": self.employee_id,
             },
-
         )
         self.create_mock.assert_not_awaited()
 
     async def test_empty_service_result_remains_empty_list(self):
-        """Пустой результат сервиса остаётся пустым списком.
+        """Сохранить пустой результат и все метаданные страницы."""
 
-        Проверяется только преобразование результата сервиса.
-        Тест не задаёт бизнес-правило обработки пустой истории
-        внутри самого прикладного сервиса.
-        """
-
-        self.list_mock.return_value = AchievementAwardList(
+        self.page_mock.return_value = AchievementAwardPage(
             count=0,
+            total=0,
             results=[],
         )
 
@@ -235,11 +244,21 @@ class AchievementAwardResponseContractTests(
         body = self.assert_envelope(response, 200)
 
         self.assertEqual(body["data"], [])
-        self.assertEqual(body["info"]["count"], 0)
-        self.list_mock.assert_awaited_once()
+        self.assertEqual(
+            body["info"],
+            {
+                "api_version": settings.VERSION,
+                "count": 0,
+                "total": 0,
+                "page": 1,
+                "page_size": 50,
+            },
+        )
+        self.page_mock.assert_awaited_once()
+        self.create_mock.assert_not_awaited()
 
     async def test_create_returns_201_and_preserves_verified_identity(self):
-        """Результат сервиса передаётся без замены администратора."""
+        """Не менять администратора и получателя ответа создания."""
 
         payload = {
             "achievement_id": str(self.achievement_id),
@@ -247,16 +266,11 @@ class AchievementAwardResponseContractTests(
             "reason": self.reason,
         }
 
-        response = await self.send(
-            "POST",
-            payload=payload,
-        )
+        response = await self.send("POST", payload=payload)
         body = self.assert_envelope(response, 201)
 
         self.assertEqual(len(body["data"]), 1)
-
         actual = AchievementAward.model_validate(body["data"][0])
-
         self.assertEqual(
             actual.model_dump(mode="json"),
             self.award.model_dump(mode="json"),
@@ -265,43 +279,29 @@ class AchievementAwardResponseContractTests(
         self.assertEqual(actual.employee_id, self.employee_id)
 
         self.create_mock.assert_awaited_once()
-        self.list_mock.assert_not_awaited()
+        self.page_mock.assert_not_awaited()
 
         sent = self.create_mock.await_args.args[1]
-
         self.assertIsInstance(sent, AchievementAwardCreate)
-        self.assertEqual(
-            sent.model_dump(mode="json"),
-            payload,
-        )
-        self.assertNotIn(
-            "granted_by",
-            sent.model_dump(),
-        )
-        self.assertNotIn(
-            "project_id",
-            sent.model_dump(),
-        )
+        self.assertEqual(sent.model_dump(mode="json"), payload)
+        self.assertNotIn("granted_by", sent.model_dump())
+        self.assertNotIn("project_id", sent.model_dump())
 
     async def test_invalid_history_filter_does_not_call_service(self):
+        """Отклонить неверный UUID до чтения истории."""
+
         response = await self.send(
             "GET",
             params={"achievement_id": "not-a-uuid"},
         )
 
-        self.assertEqual(
-            response.status_code,
-            400,
-            response.text,
-        )
-        self.assertEqual(
-            set(response.json()),
-            {"detail"},
-        )
-        self.list_mock.assert_not_awaited()
-        self.create_mock.assert_not_awaited()
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(set(response.json()), {"detail"})
+        self.assert_no_service()
 
     async def test_invalid_create_payload_does_not_call_service(self):
+        """Отклонить неверный UUID получателя до создания."""
+
         response = await self.send(
             "POST",
             payload={
@@ -311,24 +311,15 @@ class AchievementAwardResponseContractTests(
             },
         )
 
-        self.assertEqual(
-            response.status_code,
-            400,
-            response.text,
-        )
-        self.assertEqual(
-            set(response.json()),
-            {"detail"},
-        )
-        self.list_mock.assert_not_awaited()
-        self.create_mock.assert_not_awaited()
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(set(response.json()), {"detail"})
+        self.assert_no_service()
 
     def test_openapi_documents_typed_response_arrays(self):
-        """Оба метода описывают массив предметных фактов выдачи."""
+        """Описать предметные массивы и разные info для GET и POST."""
 
         document = self.app.openapi()
         path = document["paths"]["/achievement-awards"]
-
         cases = (
             ("get", "200", "AchievementAwardsResponse", False),
             ("post", "201", "AchievementAwardResponse", True),
@@ -336,11 +327,9 @@ class AchievementAwardResponseContractTests(
 
         for method, response_status, model_name, single in cases:
             with self.subTest(method=method):
-                response_schema = (
-                    path[method]["responses"][response_status]
-                    ["content"]["application/json"]["schema"]
-                )
-
+                response_schema = path[method]["responses"][
+                    response_status
+                ]["content"]["application/json"]["schema"]
                 self.assertEqual(
                     response_schema["$ref"],
                     f"#/components/schemas/{model_name}",
@@ -363,6 +352,11 @@ class AchievementAwardResponseContractTests(
                 if single:
                     self.assertEqual(data_schema["minItems"], 1)
                     self.assertEqual(data_schema["maxItems"], 1)
+                else:
+                    self.assertEqual(
+                        model_schema["properties"]["info"]["$ref"],
+                        "#/components/schemas/PaginationResponseInfo",
+                    )
 
 
 if __name__ == "__main__":

@@ -1,32 +1,19 @@
 """HTTP API каталога ачивок.
 
-Создание и изменение принимают только application/json.
+Список использует публичные page/per_page.
+Внутренние limit/offset передаются только прикладному сервису.
 
-Изображение загружается вне сервиса BOOST. В запрос создания
-или изменения передаётся готовая ссылка в data.image_url.
+Операции записи принимают application/json.
+Изображения передаются готовыми ссылками в data.image_url.
 
-Этот модуль:
-- объявляет обязательный заголовок Project-ID;
-- подключает авторизацию и журналирование;
-- проверяет тип и содержимое входящего JSON;
-- вызывает существующий сервис каталога;
-- формирует стандартные ответы API.
-
-Приём файлов, разбор multipart и обращения к Storage
-в обработчиках каталога отсутствуют.
+Правила авторизации, журналирование, логическое удаление
+и структура предметных объектов сохраняются.
 """
 
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    Query,
-    Request,
-    Response,
-    status,
-)
+from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
@@ -48,21 +35,19 @@ from app.schemas.achievement_response_schemas import (
     AchievementResponse,
     AchievementsResponse,
 )
+from app.schemas.base.pagination_schemas import PaginationQuery
 from app.schemas.base.response_schemas import (
+    PaginationResponseInfo,
     ResponseDetail,
     ResponseInfo,
 )
 from app.services.achievements.service import achievement_service
 
 
-# Зависимость сохраняет обязательный UUID в заголовке Project-ID.
-# Соответствие проекта пользовательскому контексту проверяется
-# существующей авторизацией и прикладным сервисом.
+# Заголовок остаётся обязательным UUID.
+# Проверки пользовательского контекста выполняются отдельно.
 ProjectIdHeader = Annotated[UUID, Depends(get_project_id)]
 
-
-# URL и группа документации остаются прежними.
-# Отдельные файловые маршруты здесь не регистрируются.
 router = APIRouter(
     prefix="/achievements",
     tags=["Achievements"],
@@ -70,14 +55,7 @@ router = APIRouter(
 
 
 def get_media_type(request: Request) -> str:
-    """Получить тип содержимого без дополнительных параметров.
-
-    Например, application/json; charset=utf-8 определяется
-    как application/json.
-
-    Отсутствующий Content-Type не подменяется автоматически:
-    операции записи требуют явно указанного JSON-формата.
-    """
+    """Получить Content-Type без параметров и учёта регистра."""
 
     return (
         request.headers.get("content-type", "")
@@ -88,12 +66,10 @@ def get_media_type(request: Request) -> str:
 
 
 def raise_payload_validation(exc: ValidationError) -> None:
-    """Передать ошибку модели общему обработчику валидации.
+    """Передать ошибку JSON-модели общему обработчику валидации.
 
-    Префикс body сохраняет расположение ошибки входного поля.
-
-    Общий обработчик RequestValidationError возвращает безопасный
-    BAD_REQUEST без публикации исходного тела и значений полей.
+    Префикс body сохраняет расположение входного поля.
+    Общий обработчик возвращает безопасный BAD_REQUEST.
     """
 
     errors = []
@@ -110,16 +86,10 @@ async def parse_json_payload(
     request: Request,
     model: type[AchievementCreateRequest] | type[AchievementPatch],
 ) -> AchievementCreateRequest | AchievementPatch:
-    """Проверить JSON-запрос по соответствующей входной модели.
+    """Проверить JSON по существующей входной модели.
 
-    Сначала проверяется Content-Type. Multipart, обычные формы
-    и произвольный текст не разбираются и не передаются сервису.
-
-    Данные ачивки передаются непосредственно JSON-объектом:
-    дополнительная обёртка payload не используется.
-
-    Проверка бизнес-статуса остаётся внутри существующих моделей.
-    Отдельная проверка или загрузка изображения здесь не выполняется.
+    Multipart, формы и произвольный текст не передаются сервису.
+    Проверки бизнес-статуса выполняются самой моделью.
     """
 
     if get_media_type(request) != "application/json":
@@ -138,11 +108,7 @@ async def parse_json_payload(
 async def parse_create_payload(
     request: Request,
 ) -> AchievementCreateRequest:
-    """Подготовить проверенную модель создания ачивки.
-
-    Модель требует data.status и сохраняет существующий
-    расширяемый состав остальных бизнес-атрибутов.
-    """
+    """Подготовить создание с обязательными name, data и data.status."""
 
     return await parse_json_payload(
         request,
@@ -153,12 +119,7 @@ async def parse_create_payload(
 async def parse_patch_payload(
     request: Request,
 ) -> AchievementPatch:
-    """Подготовить проверенную модель частичного изменения.
-
-    Отсутствующие поля не становятся обязательными.
-    В частности, обычный PATCH не требует повторной передачи
-    бизнес-статуса или ссылки изображения.
-    """
+    """Подготовить частичное изменение без новых обязательных полей."""
 
     return await parse_json_payload(
         request,
@@ -166,8 +127,8 @@ async def parse_patch_payload(
     )
 
 
-# Проверку JSON выполняют зависимости, а не отдельный Body-параметр.
-# Поэтому requestBody явно описывается в app/openapi_docs.py.
+# Тела записи проверяются зависимостями.
+# Их описание requestBody сохраняется в app/openapi_docs.py.
 CreatePayload = Annotated[
     AchievementCreateRequest,
     Depends(parse_create_payload),
@@ -180,12 +141,7 @@ PatchPayload = Annotated[
 
 
 def raise_catalog_error(exc: Exception) -> None:
-    """Преобразовать ошибку через существующие карты каталога.
-
-    Сохраняются доменные коды и категории HTTP-ответов.
-    Отдельное преобразование ошибок файлового хранилища
-    больше не требуется.
-    """
+    """Сохранить существующее преобразование ошибок каталога."""
 
     raise_from_code(
         exc,
@@ -195,9 +151,7 @@ def raise_catalog_error(exc: Exception) -> None:
     )
 
 
-# router.get регистрирует существующую операцию каталога.
-# nlog сохраняет журналирование вызова.
-# validate_permissions сохраняет проверку доступа по имени функции.
+# Декораторы сохраняют имя разрешения и журналирование операции.
 @router.get(
     "",
     response_model=AchievementsResponse,
@@ -209,18 +163,17 @@ def raise_catalog_error(exc: Exception) -> None:
 async def get_achievements(
     request: Request,
     project_id: ProjectIdHeader,
-    limit: int | None = Query(default=None, ge=1),
-    offset: int | None = Query(default=None, ge=0),
+    pagination: PaginationQuery,
     search: str | None = None,
     ordering: str | None = None,
     object_code: str | None = None,
 ) -> AchievementsResponse:
-    """Получить каталог с существующей фильтрацией и пагинацией.
+    """Получить страницу каталога с существующими фильтрами.
 
-    Количество объектов текущего ответа передаётся в info.count,
-    общее количество — в info.total.
+    По умолчанию используется первая страница по 50 объектов.
+    Фильтры и сортировка передаются Registry до выбора страницы.
 
-    Параметры поиска и сортировки передаются сервису без изменений.
+    Публичные limit/offset отклоняются общей зависимостью.
     """
 
     _ = project_id
@@ -228,8 +181,8 @@ async def get_achievements(
     try:
         result = await achievement_service.list(
             request,
-            limit=limit,
-            offset=offset,
+            limit=pagination.limit,
+            offset=pagination.offset,
             search=search,
             ordering=ordering,
             object_code=object_code,
@@ -243,17 +196,15 @@ async def get_achievements(
             message="Каталог ачивок получен",
         ),
         data=result.results,
-        info=ResponseInfo(
+        info=PaginationResponseInfo(
             count=len(result.results),
             total=result.count,
-            next=result.next,
-            previous=result.previous,
+            page=pagination.page,
+            page_size=pagination.per_page,
         ),
     )
 
 
-# Карточка сохраняет прежний URL и массив из одного объекта.
-# Проверки доступа и журналирование остаются подключёнными.
 @router.get(
     "/{achievement_id}",
     response_model=AchievementResponse,
@@ -289,8 +240,6 @@ async def get_achievement(
     )
 
 
-# POST сохраняет HTTP 201 и существующее имя проверки доступа.
-# Зависимость проверяет только JSON; файловый сценарий отсутствует.
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
@@ -305,13 +254,10 @@ async def create_achievement(
     project_id: ProjectIdHeader,
     payload: CreatePayload,
 ) -> AchievementResponse:
-    """Создать шаблон ачивки из JSON.
+    """Создать шаблон из JSON с явно указанным бизнес-статусом.
 
-    Если изображение уже загружено во внешнее хранилище,
-    его готовая ссылка передаётся в data.image_url.
-
-    Отсутствие изображения не запрещает создание.
-    Загрузка файла и получение ссылки не выполняются.
+    Ссылка изображения передаётся в data.image_url.
+    Загрузка и скачивание изображения не выполняются.
     """
 
     _ = project_id
@@ -334,8 +280,6 @@ async def create_achievement(
     )
 
 
-# PATCH сохраняет HTTP 200 и существующее имя проверки доступа.
-# Объединение изменённых и сохранённых данных выполняет сервис.
 @router.patch(
     "/{achievement_id}",
     response_model=AchievementResponse,
@@ -350,13 +294,10 @@ async def update_achievement(
     achievement_id: UUID,
     payload: PatchPayload,
 ) -> AchievementResponse:
-    """Частично изменить шаблон ачивки из JSON.
+    """Частично изменить шаблон без потери непереданных атрибутов.
 
-    Новая готовая ссылка передаётся в data.image_url.
-    Если поле не передано, существующая ссылка сохраняется
-    прикладным сервисом вместе с другими непереданными атрибутами.
-
-    Старое или новое изображение в Storage не изменяется.
+    Объединение данных выполняет существующий сервис.
+    Файлы и ссылки во внешнем Storage не изменяются.
     """
 
     _ = project_id
@@ -380,8 +321,6 @@ async def update_achievement(
     )
 
 
-# DELETE остаётся логическим удалением шаблона.
-# Он не является отменой выдачи и не удаляет файл изображения.
 @router.delete(
     "/{achievement_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -394,10 +333,10 @@ async def delete_achievement(
     project_id: ProjectIdHeader,
     achievement_id: UUID,
 ) -> Response:
-    """Выполнить логическое удаление без тела ответа.
+    """Логически удалить шаблон без тела ответа.
 
-    Изменяется технический статус записи Registry.
     Существующие факты выдачи и изображения не удаляются.
+    Контракт DELETE этим этапом не меняется.
     """
 
     _ = project_id
