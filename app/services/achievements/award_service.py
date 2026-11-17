@@ -24,6 +24,7 @@ from app.exceptions.main_exceptions import (
 from app.exceptions.sub_exceptions.failed_dependency_exceptions import (
     IncorrectFormatInRegistryException,
 )
+from app.libs.auth import validate_permissions
 from app.libs.auth.schema import AccessLevel
 from app.libs.auth.token import token_info
 from app.schemas.achievement import AchievementStatus
@@ -374,3 +375,23 @@ class AchievementAwardService:
 
 # Общий экземпляр сохраняет интерфейс действующих роутеров.
 achievement_award_service = AchievementAwardService()
+
+
+@validate_permissions("view_achievement_awards")
+async def get_catalog_award_counts(
+    request: Request,
+    achievement_ids: list[UUID],
+) -> dict[UUID, int]:
+    # Проверяем право на просмотр истории выдач.
+    if not achievement_award_service._access_configured(
+        request, "view_achievement_awards",
+    ):
+        raise ForbiddenException()
+    context = token_info(request)
+    if context.user_id is None:
+        raise ForbiddenException()
+    return await award_registry_client.get_award_counts(
+        request,
+        project_id=context.project_id,
+        achievement_ids=achievement_ids,
+    )

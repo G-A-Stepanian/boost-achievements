@@ -512,6 +512,67 @@ class ArchitecturePaginationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assert_no_registry()
 
+    def prepare_grouped_awards(self):
+        self.award_rows[0]["object_item"] = self.catalog_rows[0]["id"]
+        self.award_rows[1]["object_item"] = self.catalog_rows[0]["id"]
+        self.award_rows[2]["object_item"] = self.catalog_rows[1]["id"]
+        self.award_rows = self.award_rows[:3]
+
+    async def test_catalog_counts_use_one_grouped_request(self):
+        self.prepare_grouped_awards()
+        response = await self.get(CATALOG_PATH, {
+            "page": 1, "per_page": 3, "include_awarded_count": "true",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["awarded_count"] for row in response.json()["data"]], [2, 1, 0])
+        self.assertEqual(response.json()["info"]["total"], 5)
+        self.assertEqual(self.catalog_io.await_count, 1)
+        self.assertEqual(self.award_io.await_count, 1)
+        params = self.award_io.await_args.kwargs["params"]
+        self.assertEqual(params["project_id"], str(self.project_id))
+        self.assertEqual(params["object_item"], ",".join(
+            row["id"] for row in self.catalog_rows[:3]
+        ))
+
+    async def test_catalog_without_counts_preserves_old_contract(self):
+        self.catalog_rows[0]["awarded_count"] = 999
+        response = await self.get(CATALOG_PATH, {"per_page": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("awarded_count", response.json()["data"][0])
+        self.award_io.assert_not_awaited()
+
+    async def test_catalog_counts_denied_without_history_permission(self):
+        self.prepare_grouped_awards()
+        self.app.state.auth_config.permissions["view_achievement_awards"] = AccessLevel.BLOCKED
+        response = await self.get(CATALOG_PATH, {"include_awarded_count": "true"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(all("awarded_count" not in row for row in response.json()["data"]))
+        self.award_io.assert_not_awaited()
+
+    async def test_catalog_counts_check_granted_permission(self):
+        self.prepare_grouped_awards()
+        self.app.state.auth_config.permissions["view_achievement_awards"] = AccessLevel.GRANTED
+        with patch.dict(PERMISSIONS, {HISTORY_PATH: "unrelated_permission"}):
+            response = await self.get(CATALOG_PATH, {"include_awarded_count": "true"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(all("awarded_count" not in row for row in response.json()["data"]))
+        self.award_io.assert_not_awaited()
+
+    async def test_catalog_counts_registry_error_does_not_hide_catalog(self):
+        self.award_io.side_effect = RegistryTimeoutException()
+        response = await self.get(CATALOG_PATH, {"include_awarded_count": "true"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()["data"]), 5)
+        self.assertTrue(all("awarded_count" not in row for row in response.json()["data"]))
+
+    async def test_empty_catalog_skips_counts(self):
+        response = await self.get(CATALOG_PATH, {
+            "page": 10, "per_page": 1, "include_awarded_count": "true",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"], [])
+        self.award_io.assert_not_awaited()
+
     def test_openapi_has_target_pagination_contract(self):
         """Проверить параметры и отдельную схему info обоих списков."""
 

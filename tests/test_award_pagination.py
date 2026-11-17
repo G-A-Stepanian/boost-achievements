@@ -132,6 +132,101 @@ class AwardPaginationRegistryTests(unittest.IsolatedAsyncioTestCase):
             offset=offset,
         )
 
+    async def test_grouped_counts_include_zero_and_multiple_pages(self):
+        other, empty = uuid4(), uuid4()
+        rows = [
+            make_registry_row(
+                self.project_id,
+                self.achievement_id if index < 50 else other,
+                self.employee_id,
+                self.user_id,
+                self.when - timedelta(seconds=index),
+            )
+            for index in range(51)
+        ]
+        self.interact.side_effect = [
+            {"count": 51, "results": rows[:50]},
+            {"count": 51, "results": rows[50:]},
+        ]
+        counts = await self.client.get_award_counts(
+            self.request, project_id=self.project_id,
+            achievement_ids=[self.achievement_id, other, empty],
+        )
+        self.assertEqual(counts, {self.achievement_id: 50, other: 1, empty: 0})
+        self.assertEqual(self.interact.await_count, 2)
+        calls = self.interact.await_args_list
+        self.assertEqual(
+            calls[0].kwargs["params"]["object_item"],
+            ",".join(map(str, [self.achievement_id, other, empty])),
+        )
+        self.assertEqual(calls[1].kwargs["params"]["offset"], 50)
+
+    async def test_grouped_counts_reject_foreign_template(self):
+        self.interact.return_value = {"count": 2, "results": self.rows}
+        with self.assertRaises(IncorrectFormatInRegistryException):
+            await self.client.get_award_counts(
+                self.request, project_id=self.project_id,
+                achievement_ids=[uuid4()],
+            )
+
+    async def test_grouped_counts_reject_changed_total_and_duplicates(self):
+        other = uuid4()
+        rows = [
+            make_registry_row(
+                self.project_id, self.achievement_id, self.employee_id,
+                self.user_id, self.when - timedelta(seconds=index),
+            )
+            for index in range(51)
+        ]
+        for last in (
+            {"count": 50, "results": []},
+            {"count": 51, "results": [rows[49]]},
+        ):
+            with self.subTest(last=last):
+                self.interact.side_effect = [
+                    {"count": 51, "results": rows[:50]}, last,
+                ]
+                with self.assertRaises(IncorrectFormatInRegistryException):
+                    await self.client.get_award_counts(
+                        self.request, project_id=self.project_id,
+                        achievement_ids=[self.achievement_id, other],
+                    )
+
+    async def test_large_history_uses_filtered_totals(self):
+        other = uuid4()
+        rows = [
+            make_registry_row(
+                self.project_id, self.achievement_id, self.employee_id,
+                self.user_id, self.when - timedelta(seconds=index),
+            )
+            for index in range(50)
+        ]
+        def reply(**kwargs):
+            params = kwargs["params"]
+            if params["limit"] == 50:
+                return {"count": 501, "results": rows}
+            if params["object_item"] == str(self.achievement_id):
+                return {"count": 501, "results": rows[:1]}
+            return {"count": 0, "results": []}
+
+        self.interact.side_effect = reply
+        counts = await self.client.get_award_counts(
+            self.request, project_id=self.project_id,
+            achievement_ids=[self.achievement_id, other],
+        )
+        self.assertEqual(counts, {self.achievement_id: 501, other: 0})
+        self.assertEqual(self.interact.await_count, 3)
+        self.assertEqual(
+            [call.kwargs["params"]["limit"] for call in self.interact.await_args_list],
+            [50, 1, 1],
+        )
+
+    async def test_empty_group_does_not_call_registry(self):
+        self.assertEqual(await self.client.get_award_counts(
+            self.request, project_id=self.project_id, achievement_ids=[],
+        ), {})
+        self.interact.assert_not_awaited()
+
     async def test_legacy_list_keeps_formats_and_parameters(self):
         """Сохранить внутренний непостраничный метод клиента.
 

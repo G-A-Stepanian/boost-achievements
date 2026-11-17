@@ -7,6 +7,8 @@
 Ошибки Registry и программные исключения не подавляются.
 """
 
+import asyncio
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -21,6 +23,7 @@ from app.schemas.achievement_award import (
     AwardPagination,
     RegistryAwardPage,
     RegistryAwardResult,
+    to_achievement_award,
 )
 from app.services.base.registry.registry_interaction import (
     interact_with_registry,
@@ -282,6 +285,113 @@ class AwardRegistryClient:
             employee_id=employee_id,
             pagination=pagination,
         )
+
+    async def get_award_counts(
+        self,
+        request: Request,
+        *,
+        project_id: UUID,
+        achievement_ids: Sequence[UUID],
+    ) -> dict[UUID, int]:
+        # BUG-010: получаем выдачи группой для текущей страницы.
+        counts = dict.fromkeys(achievement_ids, 0)
+        ids = list(counts)
+        seen = set()
+        page_size = 50
+
+        # Ограничиваем длину URL.
+        for start in range(0, len(ids), page_size):
+            batch_ids = ids[start:start + page_size]
+            batch = set(batch_ids)
+            offset = 0
+            total = None
+            previous_key = None
+            while total is None or offset < total:
+                pagination = AwardPagination(limit=page_size, offset=offset)
+                data = await interact_with_registry(
+                    request=request,
+                    method=Method.GET,
+                    registry_url=self.base_url,
+                    registry_name="results",
+                    params={
+                        "project_id": str(project_id),
+                        "object_type": "boost_achievement_award",
+                        "object_item": ",".join(map(str, batch_ids)),
+                        "ordering": "-created_date,-id",
+                        "limit": pagination.limit,
+                        "offset": pagination.offset,
+                    },
+                    active_records=False,
+                    timeout=Timeout.MEDIUM,
+                )
+                page = self._validate_award_page(
+                    data,
+                    project_id=project_id,
+                    achievement_id=None,
+                    employee_id=None,
+                    pagination=pagination,
+                )
+                # Не возвращаем частичный подсчёт, если история изменилась.
+                if total is not None and page.count != total:
+                    raise IncorrectFormatInRegistryException()
+                total = page.count
+                for row in page.results:
+                    key = (row.created_date, row.id.int)
+                    try:
+                        if (
+                            row.object_item not in batch
+                            or row.id in seen
+                            or (previous_key is not None and key >= previous_key)
+                        ):
+                            raise ValueError("Некорректная запись выдачи")
+                        to_achievement_award(row)
+                    except (ValueError, TypeError, KeyError) as exc:
+                        raise IncorrectFormatInRegistryException() from exc
+                    previous_key = key
+                    seen.add(row.id)
+                    counts[row.object_item] += 1
+                # При большой истории запрашиваем только total каждой ачивки.
+                if offset == 0 and total > page_size * min(len(batch), 4):
+                    counts.update(await self._count_large_history(
+                        request, project_id, batch_ids,
+                    ))
+                    break
+                offset += len(page.results)
+
+        return counts
+
+    async def _count_large_history(
+        self,
+        request: Request,
+        project_id: UUID,
+        achievement_ids: Sequence[UUID],
+    ) -> dict[UUID, int]:
+        async def count_one(achievement_id: UUID) -> int:
+            page = await self.list_page(
+                request,
+                project_id=project_id,
+                achievement_id=achievement_id,
+                limit=1,
+            )
+            try:
+                for row in page.results:
+                    to_achievement_award(row)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise IncorrectFormatInRegistryException() from exc
+            return page.count
+
+        counts = {}
+        for start in range(0, len(achievement_ids), 4):
+            batch = achievement_ids[start:start + 4]
+            values = await asyncio.gather(
+                *(count_one(item) for item in batch),
+                return_exceptions=True,
+            )
+            for item, value in zip(batch, values):
+                if isinstance(value, BaseException):
+                    raise value
+                counts[item] = value
+        return counts
 
 
 award_registry_client = AwardRegistryClient()
