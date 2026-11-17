@@ -10,6 +10,7 @@
 и структура предметных объектов сохраняются.
 """
 
+import asyncio
 from typing import Annotated
 from uuid import UUID
 
@@ -18,7 +19,13 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
 from app.dependencies.project_id import get_project_id
-from app.exceptions.main_exceptions import ServiceException
+from app.exceptions.main_exceptions import (
+    FailedDependencyException,
+    ForbiddenException,
+    GatewayTimeoutException,
+    ServiceException,
+    ServiceUnavailableException,
+)
 from app.exceptions.service_exceptions import (
     ACHIEVEMENT_CODE_MAP,
     ACHIEVEMENT_DEFAULT_EXCEPTION,
@@ -26,12 +33,13 @@ from app.exceptions.service_exceptions import (
 )
 from app.libs.auth import validate_permissions
 from app.libs.exceptions import raise_from_code
-from app.libs.nestorlog import nlog
+from app.libs.nestorlog import nestor, nlog
 from app.schemas.achievement import (
     AchievementCreateRequest,
     AchievementPatch,
 )
 from app.schemas.achievement_response_schemas import (
+    AchievementCatalogItem,
     AchievementResponse,
     AchievementsResponse,
 )
@@ -41,6 +49,7 @@ from app.schemas.base.response_schemas import (
     ResponseDetail,
     ResponseInfo,
 )
+from app.services.achievements.award_service import get_catalog_award_counts
 from app.services.achievements.service import achievement_service
 
 
@@ -167,6 +176,7 @@ async def get_achievements(
     search: str | None = None,
     ordering: str | None = None,
     object_code: str | None = None,
+    include_awarded_count: bool = False,
 ) -> AchievementsResponse:
     """Получить страницу каталога с существующими фильтрами.
 
@@ -190,12 +200,37 @@ async def get_achievements(
     except Exception as exc:
         raise_catalog_error(exc)
 
+    items = [
+        AchievementCatalogItem.model_validate(item) for item in result.results
+    ]
+    if include_awarded_count and items:
+        try:
+            # BUG-006: при ошибке счётчиков каталог остаётся доступным.
+            async with asyncio.timeout(10):
+                counts = await get_catalog_award_counts(
+                    request, [item.id for item in items],
+                )
+        except ForbiddenException:
+            counts = {}
+        except (
+            FailedDependencyException,
+            ServiceUnavailableException,
+            GatewayTimeoutException,
+            TimeoutError,
+        ):
+            nestor.error("Не удалось загрузить счётчики выдач")
+            counts = {}
+        items = [
+            item.model_copy(update={"awarded_count": counts.get(item.id)})
+            for item in items
+        ]
+
     return AchievementsResponse(
         detail=ResponseDetail(
             code="OK",
             message="Каталог ачивок получен",
         ),
-        data=result.results,
+        data=items,
         info=PaginationResponseInfo(
             count=len(result.results),
             total=result.count,

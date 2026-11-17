@@ -329,7 +329,7 @@ class AchievementResponseSchemaTests(unittest.TestCase):
 
         expected_items = (
             (AchievementResponse, "Achievement"),
-            (AchievementsResponse, "Achievement"),
+            (AchievementsResponse, "AchievementCatalogItem"),
             (AchievementAwardResponse, "AchievementAward"),
             (AchievementAwardsResponse, "AchievementAward"),
         )

@@ -7,7 +7,7 @@
 Одиночные операции сохраняют существующую схему info.
 """
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.schemas.achievement import Achievement
 from app.schemas.achievement_award import AchievementAward
@@ -32,6 +32,22 @@ class AchievementResponse(SuccessfulResponse):
     )
 
 
+class AchievementCatalogItem(Achievement):
+    # BUG-010: количество выдач вычисляется, а не хранится в шаблоне.
+    awarded_count: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_registry_item(cls, value):
+        if isinstance(value, Achievement) and not isinstance(value, cls):
+            return value.model_dump(exclude={"awarded_count"})
+        return value
+
+
 class AchievementsResponse(SuccessfulResponse):
     """Вернуть страницу каталога и обязательные метаданные.
 
@@ -42,7 +58,7 @@ class AchievementsResponse(SuccessfulResponse):
     пустой выборки не относится к этому изменению.
     """
 
-    data: list[Achievement] = Field(
+    data: list[AchievementCatalogItem] = Field(
         ...,
         description="Ачивки текущей страницы",
     )

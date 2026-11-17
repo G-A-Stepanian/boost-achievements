@@ -317,7 +317,8 @@ class AchievementReadResponseContractTests(
                 self.assertEqual(data_schema["type"], "array")
                 self.assertEqual(
                     data_schema["items"]["$ref"],
-                    "#/components/schemas/Achievement",
+                    "#/components/schemas/Achievement" if single_item
+                    else "#/components/schemas/AchievementCatalogItem",
                 )
 
                 if single_item:
