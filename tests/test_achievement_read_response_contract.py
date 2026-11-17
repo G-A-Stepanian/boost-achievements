@@ -189,6 +189,7 @@ class AchievementReadResponseContractTests(
                 "search": "Первый",
                 "ordering": "name",
                 "object_code": "boost_first_step",
+                "status": None,
             },
         )
 
