@@ -23,6 +23,7 @@ from app.schemas.achievement import (
     AchievementCreate,
     AchievementList,
     AchievementPatch,
+    AchievementStatus,
 )
 from app.services.base.registry.registry_interaction import (
     interact_with_registry,
@@ -128,6 +129,7 @@ class AchievementRegistryClient:
         ordering: str | None = None,
         object_type: str | None = None,
         object_code: str | None = None,
+        status: AchievementStatus | None = None,
     ) -> AchievementList:
         """Получить каталог с фильтрами и внутренней пагинацией.
 
@@ -147,6 +149,8 @@ class AchievementRegistryClient:
             "ordering": ordering,
             "object_type": object_type,
             "object_code": object_code,
+            # BUG-012: фильтруем бизнес-статус до пагинации.
+            "data": f"status__exact={status.value}" if status is not None else None,
         }
         params = {
             key: value
@@ -165,13 +169,21 @@ class AchievementRegistryClient:
         )
 
         if limit is not None:
-            return self._validate_achievement_page(
+            result = self._validate_achievement_page(
                 data,
                 limit=limit,
                 offset=0 if offset is None else offset,
             )
+        else:
+            result = self._validate_achievement_list(data)
 
-        return self._validate_achievement_list(data)
+        if status is not None and any(
+            (item.data or {}).get("status") != status.value
+            for item in result.results
+        ):
+            raise IncorrectFormatInRegistryException()
+
+        return result
 
     async def get(
         self,

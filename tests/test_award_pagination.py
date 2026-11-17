@@ -1170,6 +1170,7 @@ class AwardPaginationHTTPTests(unittest.IsolatedAsyncioTestCase):
                             "search": "Ачивка",
                             "ordering": "-created_date",
                             "object_code": "example",
+                            "status": None,
                         },
                     )
 

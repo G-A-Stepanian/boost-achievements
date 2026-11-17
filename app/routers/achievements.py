@@ -37,6 +37,7 @@ from app.libs.nestorlog import nestor, nlog
 from app.schemas.achievement import (
     AchievementCreateRequest,
     AchievementPatch,
+    AchievementStatus,
 )
 from app.schemas.achievement_response_schemas import (
     AchievementCatalogItem,
@@ -177,6 +178,7 @@ async def get_achievements(
     ordering: str | None = None,
     object_code: str | None = None,
     include_awarded_count: bool = False,
+    status: AchievementStatus | None = None,
 ) -> AchievementsResponse:
     """Получить страницу каталога с существующими фильтрами.
 
@@ -196,6 +198,7 @@ async def get_achievements(
             search=search,
             ordering=ordering,
             object_code=object_code,
+            status=status,
         )
     except Exception as exc:
         raise_catalog_error(exc)

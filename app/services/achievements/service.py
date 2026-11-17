@@ -25,6 +25,7 @@ from app.schemas.achievement import (
     AchievementCreateRequest,
     AchievementList,
     AchievementPatch,
+    AchievementStatus,
 )
 from app.schemas.base.token_schemas import TokenInfo
 from app.services.registry.achievement_client import (
@@ -111,12 +112,12 @@ class AchievementService:
         search: str | None = None,
         ordering: str | None = None,
         object_code: str | None = None,
+        status: AchievementStatus | None = None,
     ) -> AchievementList:
         """Получить каталог в контексте текущего проекта.
 
         Фильтрацию технически удалённых записей выполняет
-        существующий Registry-клиент. Новый фильтр бизнес-статуса
-        в рамках этого этапа не добавляется.
+        Registry-клиент. Бизнес-статус фильтруется до пагинации.
         """
 
         context = self._token_context(request)
@@ -130,6 +131,7 @@ class AchievementService:
             search=search,
             ordering=ordering,
             object_code=object_code,
+            status=status,
         )
 
     async def get(

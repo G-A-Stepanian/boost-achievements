@@ -168,18 +168,30 @@ class ArchitecturePaginationTests(unittest.IsolatedAsyncioTestCase):
     def catalog_response(self, **kwargs):
         """Вернуть страницу каталога по переданным клиентом параметрам."""
 
-        return self.make_page(
-            self.catalog_rows,
-            kwargs["params"],
-        )
+        params = kwargs["params"]
+        rows = self.catalog_rows
+        if "data" in params:
+            key, value = params["data"].split("=", 1)
+            self.assertEqual(key, "status__exact")
+            rows = [row for row in rows if row["data"].get("status") == value]
+        if params.get("search"):
+            term = params["search"].lower()
+            rows = [
+                row for row in rows
+                if term in row["name"].lower()
+                or term in row["data"].get("description", "").lower()
+            ]
+        return self.make_page(rows, params)
 
     def award_response(self, **kwargs):
         """Вернуть страницу истории по переданным клиентом параметрам."""
 
-        return self.make_page(
-            self.award_rows,
-            kwargs["params"],
-        )
+        params = kwargs["params"]
+        rows = self.award_rows
+        if params.get("object_item"):
+            ids = params["object_item"].split(",")
+            rows = [row for row in rows if row["object_item"] in ids]
+        return self.make_page(rows, params)
 
     def make_token(self):
         """Подписать JWT с разрешениями чтения обоих списков."""
@@ -409,6 +421,80 @@ class ArchitecturePaginationTests(unittest.IsolatedAsyncioTestCase):
             body["data"][0]["data"],
             self.catalog_rows[2]["data"],
         )
+
+    async def test_catalog_status_filters_before_pagination(self):
+        self.catalog_rows[1]["data"]["status"] = "draft"
+        self.catalog_rows[3]["data"]["status"] = "archived"
+        self.catalog_rows[4]["data"]["status"] = "archived"
+
+        for value, indices in (
+            ("active", [0, 2]), ("draft", [1]), ("archived", [3, 4]),
+        ):
+            for page, index in enumerate(indices, 1):
+                with self.subTest(value=value, page=page):
+                    response = await self.get(CATALOG_PATH, {
+                        "status": value, "page": page, "per_page": 1,
+                    })
+                    body = self.assert_page(
+                        response, page=page, size=1, count=1, total=len(indices),
+                    )
+                    self.assertEqual(
+                        body["data"][0]["id"], self.catalog_rows[index]["id"],
+                    )
+                    params = self.catalog_io.await_args.kwargs["params"]
+                    self.assertEqual(params["data"], f"status__exact={value}")
+                    self.assertEqual(params["meta_status"], "active")
+                    self.assertEqual(params["offset"], page - 1)
+
+        response = await self.get(CATALOG_PATH)
+        self.assert_page(response, page=1, size=50, count=5, total=5)
+        self.assertNotIn("data", self.catalog_io.await_args.kwargs["params"])
+
+    async def test_catalog_status_search_and_counts(self):
+        self.prepare_grouped_awards()
+        self.catalog_rows[0]["data"]["status"] = "archived"
+        self.catalog_rows[2]["data"]["status"] = "archived"
+        response = await self.get(CATALOG_PATH, {
+            "status": "archived", "search": "Ачивка 0",
+            "page": 1, "per_page": 1, "include_awarded_count": "true",
+        })
+        body = self.assert_page(response, page=1, size=1, count=1, total=1)
+        self.assertEqual(body["data"][0]["awarded_count"], 2)
+        self.assertEqual(
+            self.award_io.await_args.kwargs["params"]["object_item"],
+            self.catalog_rows[0]["id"],
+        )
+        response = await self.get(CATALOG_PATH, {
+            "status": "draft", "include_awarded_count": "true",
+        })
+        self.assert_page(response, page=1, size=50, count=0, total=0)
+        self.award_io.assert_not_awaited()
+
+    async def test_invalid_catalog_status_does_not_call_registry(self):
+        for value in ("all", "inactive", "ACTIVE", "", " active", "null"):
+            with self.subTest(value=value):
+                response = await self.get(CATALOG_PATH, {"status": value})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.json()["detail"]["code"], "BAD_REQUEST")
+                self.assert_no_registry()
+
+    async def test_catalog_rejects_wrong_registry_status(self):
+        self.catalog_io.side_effect = None
+        self.catalog_io.return_value = {
+            "count": 1, "results": [self.catalog_rows[0]],
+        }
+        response = await self.get(CATALOG_PATH, {"status": "archived"})
+        self.assertEqual(response.status_code, 424, response.text)
+
+    def test_catalog_status_openapi(self):
+        schema = self.app.openapi()
+        operation = schema["paths"][CATALOG_PATH]["get"]
+        param = next(p for p in operation["parameters"] if p["name"] == "status")
+        self.assertFalse(param["required"])
+        self.assertEqual(param.get("description", ""), "")
+        enum = schema["components"]["schemas"]["AchievementStatus"]
+        self.assertEqual(set(enum["enum"]), {"active", "draft", "archived"})
+        self.assertEqual(enum.get("description", ""), "")
 
     async def test_history_filters_and_ordering_are_preserved(self):
         """Передать оба фильтра до пагинации и сохранить порядок."""
